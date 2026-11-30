@@ -67,18 +67,31 @@ pub struct Lobby {
 impl Lobby {
     /// Register a native host through the same API used by browser lobby creators.
     pub async fn create(config: SetupConfig, max_participants: usize) -> Result<Self> {
+        Self::create_with(config, max_participants, false).await
+    }
+
+    /// Register a persistent native host: the setup service renews it within its
+    /// longer persistent lifetime cap and reuses departed guests' seats. A service
+    /// without persistent lobbies creates an ordinary one; compare
+    /// [`Lobby::max_expires_at`] when the difference matters.
+    pub async fn create_persistent(config: SetupConfig, max_participants: usize) -> Result<Self> {
+        Self::create_with(config, max_participants, true).await
+    }
+
+    async fn create_with(
+        config: SetupConfig,
+        max_participants: usize,
+        persistent: bool,
+    ) -> Result<Self> {
         if !(2..=16).contains(&max_participants) {
             return Err(WebRtcError("lobby capacity must be 2..=16"));
         }
         let http = Self::http()?;
-        let body = request(
-            &http,
-            &config,
-            "/lobbies",
-            json!({"maxParticipants": max_participants}),
-            None,
-        )
-        .await?;
+        let mut request_body = json!({"maxParticipants": max_participants});
+        if persistent {
+            request_body["persistent"] = json!(true);
+        }
+        let body = request(&http, &config, "/lobbies", request_body, None).await?;
         let lobby_id = body["lobbyId"]
             .as_str()
             .ok_or(WebRtcError("missing lobby id"))?
@@ -198,6 +211,14 @@ impl Lobby {
     }
     pub fn host_participant_id(&self) -> &str {
         &self.participant.host_participant_id
+    }
+    /// The lobby's current expiry, Unix milliseconds; renewal moves it.
+    pub fn expires_at(&self) -> u64 {
+        self.participant.expires_at
+    }
+    /// The latest expiry renewal can reach, Unix milliseconds.
+    pub fn max_expires_at(&self) -> u64 {
+        self.participant.max_expires_at
     }
 
     /// Keep the creator's existing lobby alive within its configured lifetime cap.
@@ -461,5 +482,57 @@ pub(super) mod test_support {
             socket: clients.remove(0),
         };
         (lobby("00000001"), lobby("00000002"), tasks)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    /// The body each lobby creation sends, read by a stand-in service that refuses the
+    /// following signaling upgrade.
+    async fn creation_body(persistent: bool) -> Value {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let config = SetupConfig::new(
+            &format!("http://{}", listener.local_addr().unwrap()),
+            "http://localhost",
+        )
+        .unwrap();
+        let service = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            let mut bytes = [0; 4096];
+            while !request.windows(4).any(|w| w == b"\r\n\r\n") || !request.ends_with(b"}") {
+                let read = stream.read(&mut bytes).await.unwrap();
+                request.extend_from_slice(&bytes[..read]);
+            }
+            let body = json!({"lobbyId":"000000000001","participantId":"00000001","participantToken":"0".repeat(64),"hostParticipantId":"00000001","expiresAt":1,"maxExpiresAt":2}).to_string();
+            let response = format!(
+                "HTTP/1.1 201 Created\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            stream.write_all(response.as_bytes()).await.unwrap();
+            let start = request.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+            serde_json::from_slice::<Value>(&request[start..]).unwrap()
+        });
+        let created = if persistent {
+            Lobby::create_persistent(config, 16).await
+        } else {
+            Lobby::create(config, 16).await
+        };
+        assert!(created.is_err(), "the stand-in service has no signaling");
+        service.await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn only_persistent_hosts_ask_for_a_persistent_lobby() {
+        assert_eq!(
+            creation_body(true).await,
+            json!({"maxParticipants": 16, "persistent": true})
+        );
+        assert_eq!(creation_body(false).await, json!({"maxParticipants": 16}));
     }
 }
