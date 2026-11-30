@@ -8,7 +8,11 @@ native/browser channel and admission contract.
 
 Create `SetupConfig` with the deployment's HTTPS origin and an allowed browser
 origin. HTTP is accepted only for loopback. `Lobby::create` registers the native
-host through `POST /lobbies`; guests use `Lobby::join`. Both retain capabilities
+host through `POST /lobbies`; guests use `Lobby::join`. A host that keeps serving for
+days uses `Lobby::create_persistent`, which asks for the setup service's persistent
+lobby: the same per-renewal lifetime, a longer absolute cap and reuse of departed
+guests' seats. A service without persistent lobbies creates an ordinary one; compare
+`Lobby::max_expires_at` when that matters. Both retain capabilities
 only in memory and obtain TURN credentials through the authenticated existing
 endpoint. Use an actual local interface address in the WebRTC bind configuration.
 
