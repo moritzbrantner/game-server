@@ -52,6 +52,9 @@ struct Pipeline<S: GameSimulation> {
     committed_tick: u64,
     latest_tick: u64,
     in_flight: Option<InFlight>,
+    /// The canonical snapshot of `latest_tick` while no batch carries it yet: a commit
+    /// that lands starts the next batch from it at once (no second encode).
+    pending_snapshot: Option<SimulationSnapshot>,
     /// Encoded bytes of the last batch's checkpoint and publication, and the
     /// journal bytes the last tick added: the estimate that keeps a pending
     /// batch inside `max_batch_bytes` before it is captured.
@@ -155,6 +158,7 @@ impl<S: GameSimulation> Pipeline<S> {
             remaining,
         )
         .map_err(PersistenceError::new)?;
+        self.pending_snapshot = None;
         self.fixed_bytes = checkpoint_bytes + publication_bytes(&publication);
         self.pending_journal_bytes = 0;
         self.last_growth = 0;
@@ -201,24 +205,39 @@ impl<S: GameSimulation> Pipeline<S> {
             return false;
         }
         let _ = self.snapshots.send(captured.publication);
-        self.flush_if_frozen(&mut runtime)
+        self.start_pending(&mut runtime)
     }
 
     /// A frozen, still-hosted match (empty-match suspension) commits the ticks
     /// it advanced before freezing, so its window can drain to empty. Retired
     /// matches discard them instead. Returns false when the tick loop must end.
     fn flush_if_frozen(&mut self, runtime: &mut MatchRuntime<S>) -> bool {
-        if !runtime.is_frozen()
-            || self.in_flight.is_some()
-            || self.latest_tick <= self.committed_tick
-            || self.retired()
-        {
+        if !runtime.is_frozen() {
             return true;
         }
-        let started = runtime
-            .snapshot()
-            .map_err(|error| PersistenceError::new(error.to_string()))
-            .and_then(|snapshot| self.start_commit(runtime, snapshot));
+        self.start_pending(runtime)
+    }
+
+    /// Starts the batch of the ticks advanced while the last commit ran as soon
+    /// as it lands, at the current tick boundary, instead of at the next tick:
+    /// a durable outcome then waits for at most the rest of the commit in flight
+    /// and one more. Retired matches discard those ticks instead. Runtime lock
+    /// held. Returns false when the tick loop must end.
+    fn start_pending(&mut self, runtime: &mut MatchRuntime<S>) -> bool {
+        if self.in_flight.is_some() || self.latest_tick <= self.committed_tick || self.retired() {
+            return true;
+        }
+        let snapshot = match self
+            .pending_snapshot
+            .take()
+            .filter(|snapshot| snapshot.tick == runtime.current_tick())
+        {
+            Some(snapshot) => Ok(snapshot),
+            None => runtime
+                .snapshot()
+                .map_err(|error| PersistenceError::new(error.to_string())),
+        };
+        let started = snapshot.and_then(|snapshot| self.start_commit(runtime, snapshot));
         match started {
             Ok(()) => {
                 self.report_window();
@@ -260,6 +279,7 @@ impl<S: GameSimulation> Pipeline<S> {
                 .map_err(|error| PersistenceError::new(error.to_string()))?;
             self.last_growth = pending.saturating_sub(self.pending_journal_bytes);
             self.pending_journal_bytes = pending;
+            self.pending_snapshot = Some(snapshot);
             Ok(())
         });
         if let Err(error) = result {
@@ -329,6 +349,7 @@ pub(super) fn run<S: GameSimulation>(
         committed_tick: 0,
         latest_tick: 0,
         in_flight: None,
+        pending_snapshot: None,
         fixed_bytes: 0,
         pending_journal_bytes: 0,
         last_growth: 0,
