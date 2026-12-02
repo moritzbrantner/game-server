@@ -1,6 +1,6 @@
 # Durable commits gate hosted publication
 
-Status: accepted
+Status: accepted; its serial backpressure (runtime mutex held across each commit) is superseded by [ADR 0016](0016-pipelined-durable-commits.md).
 
 ## Problem
 

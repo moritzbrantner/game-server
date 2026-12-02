@@ -1,0 +1,368 @@
+//! Pipelined durable commits (ADR 0016): the tick loop keeps simulating while
+//! one commit is in flight, within a bounded window, and publishes a tick only
+//! after the batch carrying it is durable.
+use super::HostedMatch;
+use crate::connection::{SnapshotPublication, committed_snapshot_publication};
+use crate::{
+    GameSimulation, MatchId, MatchRuntime, PersistenceError, SimulationSnapshot,
+    SnapshotCommitBatch, SnapshotPersistence,
+};
+use std::{
+    future::Future,
+    pin::Pin,
+    sync::{Arc, Weak, atomic::Ordering},
+    time::Duration,
+};
+use tokio::{
+    sync::{Mutex, broadcast},
+    time::MissedTickBehavior,
+};
+
+/// Whether a durable match holds simulation that is not yet committed.
+/// Updated under the runtime lock, so a lock holder reads a consistent value.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum DurableWindow {
+    /// Every advanced tick is durable and no commit is in flight.
+    Empty,
+    /// A commit is in flight or advanced ticks await the next batch.
+    Open,
+    /// A commit failed, timed out or was abandoned; the writer is fenced.
+    Failed,
+}
+
+struct CapturedBatch {
+    batch: SnapshotCommitBatch,
+    publication: SnapshotPublication,
+    /// Replay length at capture: the records the batch made durable.
+    replay_end: usize,
+}
+
+type Completion = (Result<(), PersistenceError>, CapturedBatch);
+type InFlight = Pin<Box<dyn Future<Output = Completion> + Send>>;
+
+struct Pipeline<S: GameSimulation> {
+    id: MatchId,
+    runtime: Arc<Mutex<MatchRuntime<S>>>,
+    snapshots: broadcast::Sender<SnapshotPublication>,
+    owner: Weak<HostedMatch<S>>,
+    persistence: SnapshotPersistence,
+    window_ticks: u64,
+    /// Replay index of the first record not yet carried by a batch.
+    cursor: usize,
+    committed_tick: u64,
+    latest_tick: u64,
+    in_flight: Option<InFlight>,
+    /// Encoded bytes of the last batch's checkpoint and publication, and the
+    /// journal bytes the last tick added: the estimate that keeps a pending
+    /// batch inside `max_batch_bytes` before it is captured.
+    fixed_bytes: usize,
+    pending_journal_bytes: usize,
+    last_growth: usize,
+}
+
+impl<S: GameSimulation> Pipeline<S> {
+    fn dirty(&self) -> bool {
+        self.in_flight.is_some() || self.latest_tick > self.committed_tick
+    }
+    fn hosted(&self) -> Option<Arc<HostedMatch<S>>> {
+        self.owner.upgrade()
+    }
+    fn retired(&self) -> bool {
+        self.hosted()
+            .is_none_or(|hosted| hosted.retired.load(Ordering::Acquire))
+    }
+    /// Call with the runtime lock held.
+    fn report_window(&self) {
+        if let Some(hosted) = self.hosted() {
+            hosted.window.send_replace(if self.dirty() {
+                DurableWindow::Open
+            } else {
+                DurableWindow::Empty
+            });
+        }
+    }
+    /// Whether the tick loop must wait for the in-flight commit before
+    /// advancing: the tick or byte bound of the uncommitted window is reached.
+    /// The byte estimate reserves two ticks of growth: the tick about to run
+    /// and the one that captures the next batch right after this commit lands.
+    fn window_full(&self) -> bool {
+        self.in_flight.is_some()
+            && (self.latest_tick.saturating_sub(self.committed_tick) >= self.window_ticks
+                || self
+                    .pending_journal_bytes
+                    .saturating_add(self.last_growth.saturating_mul(2))
+                    .saturating_add(self.fixed_bytes)
+                    > self.persistence.max_batch_bytes)
+    }
+}
+
+impl<S: GameSimulation> Drop for Pipeline<S> {
+    /// Cancellation (host stop, abort) or a panic with uncommitted simulation
+    /// leaves the writer fenced, exactly like a failed commit.
+    fn drop(&mut self) {
+        if !self.dirty() {
+            return;
+        }
+        if let Some(hosted) = self.hosted() {
+            hosted.window.send_replace(DurableWindow::Failed);
+        }
+        if let Ok(mut runtime) = self.runtime.try_lock() {
+            runtime.fail_persistence();
+        } else if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let runtime = Arc::clone(&self.runtime);
+            handle.spawn(async move { runtime.lock().await.fail_persistence() });
+        }
+    }
+}
+
+impl<S: GameSimulation> Pipeline<S> {
+    /// Captures the batch of every tick since the last one at the current
+    /// tick boundary, then starts its commit. Runtime lock held.
+    fn start_commit(
+        &mut self,
+        runtime: &MatchRuntime<S>,
+        snapshot: SimulationSnapshot,
+    ) -> Result<(), PersistenceError> {
+        let failure = |error: &dyn std::fmt::Display| PersistenceError::new(error.to_string());
+        let limit = self.persistence.max_batch_bytes;
+        let (checkpoint, checkpoint_bytes) = runtime
+            .checkpoint_image(snapshot.clone())
+            .map_err(|error| failure(&error))?;
+        let (journal, journal_bytes) = runtime
+            .replay_suffix(self.cursor, limit)
+            .map_err(|error| failure(&error))?;
+        let remaining = limit
+            .checked_sub(journal_bytes)
+            .and_then(|left| left.checked_sub(checkpoint_bytes))
+            .ok_or_else(|| {
+                PersistenceError::new("persistence batch exceeds configured byte limit")
+            })?;
+        let publication = committed_snapshot_publication(
+            runtime,
+            snapshot.clone(),
+            checkpoint
+                .sessions
+                .sessions
+                .iter()
+                .map(|session| session.player_id),
+            remaining,
+        )
+        .map_err(PersistenceError::new)?;
+        self.fixed_bytes = checkpoint_bytes + publication_bytes(&publication);
+        self.pending_journal_bytes = 0;
+        self.last_growth = 0;
+        self.cursor = runtime.replay_len();
+        let captured = CapturedBatch {
+            batch: SnapshotCommitBatch {
+                match_id: self.id.clone(),
+                snapshot,
+                journal,
+                checkpoint,
+            },
+            publication,
+            replay_end: self.cursor,
+        };
+        let persistence = self.persistence.clone();
+        self.in_flight = Some(Box::pin(async move {
+            let result = persistence.commit(&captured.batch).await;
+            (result, captured)
+        }));
+        Ok(())
+    }
+
+    /// Settles a finished commit. Returns false when the tick loop must end.
+    async fn finish(&mut self, (result, captured): Completion) -> bool {
+        let lock = Arc::clone(&self.runtime);
+        let mut runtime = lock.lock().await;
+        if let Err(error) = result {
+            self.fail(&mut runtime, &error);
+            return false;
+        }
+        let checkpoint = captured.batch.checkpoint;
+        self.cursor = runtime.rebase_committed_checkpoint(&checkpoint, captured.replay_end);
+        self.committed_tick = checkpoint.current_tick;
+        let Some(hosted) = self.hosted() else {
+            return false;
+        };
+        *hosted
+            .committed_checkpoint
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner()) = Some(checkpoint);
+        self.report_window();
+        if hosted.retired.load(Ordering::Acquire) {
+            // Retirement settles the in-flight commit but publishes nothing.
+            return false;
+        }
+        let _ = self.snapshots.send(captured.publication);
+        self.flush_if_frozen(&mut runtime)
+    }
+
+    /// A frozen, still-hosted match (empty-match suspension) commits the ticks
+    /// it advanced before freezing, so its window can drain to empty. Retired
+    /// matches discard them instead. Returns false when the tick loop must end.
+    fn flush_if_frozen(&mut self, runtime: &mut MatchRuntime<S>) -> bool {
+        if !runtime.is_frozen()
+            || self.in_flight.is_some()
+            || self.latest_tick <= self.committed_tick
+            || self.retired()
+        {
+            return true;
+        }
+        let started = runtime
+            .snapshot()
+            .map_err(|error| PersistenceError::new(error.to_string()))
+            .and_then(|snapshot| self.start_commit(runtime, snapshot));
+        match started {
+            Ok(()) => {
+                self.report_window();
+                true
+            }
+            Err(error) => {
+                self.fail(runtime, &error);
+                false
+            }
+        }
+    }
+
+    /// One scheduled tick: wait for the in-flight commit if the window is
+    /// full, advance, then start a commit unless one is still in flight.
+    /// Returns false when the tick loop must end.
+    async fn tick(&mut self) -> bool {
+        if self.window_full() {
+            // Serial backpressure: the window is full.
+            let completion = self.next_completion().await;
+            if !self.finish(completion).await {
+                return false;
+            }
+        }
+        let lock = Arc::clone(&self.runtime);
+        let mut runtime = lock.lock().await;
+        if runtime.is_frozen() {
+            return self.flush_if_frozen(&mut runtime);
+        }
+        let advanced = runtime
+            .advance_tick()
+            .map_err(|error| PersistenceError::new(error.to_string()));
+        let result = advanced.and_then(|snapshot| {
+            self.latest_tick = snapshot.tick;
+            if self.in_flight.is_none() {
+                return self.start_commit(&runtime, snapshot);
+            }
+            let pending = runtime
+                .replay_suffix_bytes(self.cursor)
+                .map_err(|error| PersistenceError::new(error.to_string()))?;
+            self.last_growth = pending.saturating_sub(self.pending_journal_bytes);
+            self.pending_journal_bytes = pending;
+            Ok(())
+        });
+        if let Err(error) = result {
+            self.fail(&mut runtime, &error);
+            return false;
+        }
+        self.report_window();
+        true
+    }
+
+    async fn next_completion(&mut self) -> Completion {
+        let completion = self
+            .in_flight
+            .as_mut()
+            .expect("a completion is awaited only while a commit is in flight")
+            .await;
+        self.in_flight = None;
+        completion
+    }
+
+    /// Fences the writer, closes its connections and publishes nothing more:
+    /// recovery resumes at the last committed tick.
+    fn fail(&mut self, runtime: &mut MatchRuntime<S>, error: &PersistenceError) {
+        runtime.fail_persistence();
+        self.in_flight = None;
+        if let Some(hosted) = self.hosted() {
+            hosted.window.send_replace(DurableWindow::Failed);
+            let _ = hosted.shutdown.send(());
+        }
+        eprintln!(
+            "persistence_commit_failed match={} tick={} committed_tick={} error={error}",
+            self.id,
+            runtime.current_tick(),
+            self.committed_tick
+        );
+        // Already fenced: the drop guard has nothing left to do.
+        self.committed_tick = self.latest_tick;
+    }
+}
+
+fn publication_bytes(publication: &SnapshotPublication) -> usize {
+    match publication {
+        SnapshotPublication::Shared(frame) => frame.len(),
+        SnapshotPublication::PlayerScoped => 0,
+        SnapshotPublication::CommittedPlayers(frames) => frames.values().map(|f| f.len()).sum(),
+    }
+}
+
+/// The durable tick loop of one match. Host stop aborts it (the in-flight
+/// commit is cancelled and the writer fenced); match shutdown (retirement)
+/// lets it settle the in-flight commit first, publishing nothing more.
+pub(super) fn run<S: GameSimulation>(
+    id: MatchId,
+    hosted: &Arc<HostedMatch<S>>,
+    stop: broadcast::Receiver<()>,
+    tick_hz: u16,
+    persistence: SnapshotPersistence,
+) -> impl Future<Output = ()> + Send + 'static {
+    let pipeline = Pipeline {
+        id,
+        runtime: Arc::clone(&hosted.runtime),
+        snapshots: hosted.snapshots.clone(),
+        owner: Arc::downgrade(hosted),
+        window_ticks: persistence.max_uncommitted_ticks(tick_hz),
+        persistence,
+        cursor: hosted.initial_replay_len,
+        committed_tick: 0,
+        latest_tick: 0,
+        in_flight: None,
+        fixed_bytes: 0,
+        pending_journal_bytes: 0,
+        last_growth: 0,
+    };
+    run_pipeline(pipeline, stop, hosted.shutdown.subscribe(), tick_hz)
+}
+
+async fn run_pipeline<S: GameSimulation>(
+    mut pipeline: Pipeline<S>,
+    mut stop: broadcast::Receiver<()>,
+    mut shutdown: broadcast::Receiver<()>,
+    tick_hz: u16,
+) {
+    // The initial runtime state is the application's durable basis.
+    let current_tick = pipeline.runtime.lock().await.current_tick();
+    pipeline.committed_tick = current_tick;
+    pipeline.latest_tick = current_tick;
+    let mut ticker = tokio::time::interval(Duration::from_micros(1_000_000 / u64::from(tick_hz)));
+    ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    loop {
+        let in_flight = pipeline.in_flight.is_some();
+        tokio::select! {
+            biased;
+            _ = stop.recv() => return,
+            _ = shutdown.recv() => {
+                if in_flight {
+                    let completion = pipeline.next_completion().await;
+                    pipeline.finish(completion).await;
+                }
+                return;
+            }
+            completion = pipeline.next_completion(), if in_flight => {
+                if !pipeline.finish(completion).await {
+                    return;
+                }
+            }
+            _ = ticker.tick() => {
+                if !pipeline.tick().await {
+                    return;
+                }
+            }
+        }
+    }
+}

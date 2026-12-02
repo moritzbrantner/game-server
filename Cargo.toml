@@ -66,6 +66,8 @@ wtransport = { version = "0.7.2", optional = true, default-features = false, fea
 [dev-dependencies]
 # Self-signed identities let tests run real WebTransport sessions on loopback.
 wtransport = { version = "=0.7.2", default-features = false, features = ["quinn", "ring", "self-signed"] }
+# Paused virtual time measures pipelined commits deterministically.
+tokio = { version = "1.53.1", features = ["test-util"] }
 
 [lints.rust]
 unsafe_code = "forbid"

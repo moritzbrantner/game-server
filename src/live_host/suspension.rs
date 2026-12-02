@@ -127,15 +127,47 @@ impl<S: GameSimulation> LiveMatchHost<S> {
             if runtime.is_draining() || runtime.is_frozen() {
                 return Err(LiveHostError::Draining);
             }
-            let image = runtime
-                .checkpoint_replay()
-                .map_err(LiveHostError::Recovery)?;
-            runtime.freeze_for_recovery();
-            *hosted
-                .pending_suspension
-                .lock()
-                .unwrap_or_else(|poison| poison.into_inner()) = Some(image.clone());
-            image
+            if self.has_persistence() {
+                // The durable image is the last committed checkpoint: freeze,
+                // let the tick task commit every tick already advanced (ADR
+                // 0016), then suspend exactly that durable boundary.
+                runtime.freeze_for_recovery();
+                let mut window = hosted.window.subscribe();
+                drop(runtime);
+                let drained = window
+                    .wait_for(|state| *state != super::DurableWindow::Open)
+                    .await
+                    .map(|state| *state);
+                if !matches!(drained, Ok(super::DurableWindow::Empty)) {
+                    return Err(LiveHostError::Suspension(PersistenceError::new(
+                        "durable commit failed before suspension; match retained frozen",
+                    )));
+                }
+                let committed = hosted
+                    .committed_checkpoint
+                    .lock()
+                    .unwrap_or_else(|poison| poison.into_inner())
+                    .clone();
+                let Some(image) = committed else {
+                    hosted.runtime.lock().await.resume_after_failed_recovery();
+                    return Err(LiveHostError::NotCommitted);
+                };
+                *hosted
+                    .pending_suspension
+                    .lock()
+                    .unwrap_or_else(|poison| poison.into_inner()) = Some(image.clone());
+                image
+            } else {
+                let image = runtime
+                    .checkpoint_replay()
+                    .map_err(LiveHostError::Recovery)?;
+                runtime.freeze_for_recovery();
+                *hosted
+                    .pending_suspension
+                    .lock()
+                    .unwrap_or_else(|poison| poison.into_inner()) = Some(image.clone());
+                image
+            }
         };
         tokio::time::timeout(timeout, confirm(image.clone()))
             .await
