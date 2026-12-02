@@ -474,6 +474,58 @@ async fn ticks_continue_during_a_commit_and_the_next_batch_carries_every_later_t
     assert!(third.reply.is_closed());
 }
 
+/// A commit that lands between ticks starts the next batch at once, at the tick
+/// the match has reached, instead of at the next tick boundary: a durable outcome
+/// waits for the rest of the commit in flight and one more, not a tick longer.
+#[tokio::test(start_paused = true)]
+async fn a_landed_commit_starts_the_next_batch_without_waiting_for_a_tick() {
+    let (host, id, mut requests) = host(Duration::from_secs(5), 1_000_000);
+    let hosted = host.get(&id).unwrap();
+    let mut snapshots = hosted.snapshots.subscribe();
+    host.claim().unwrap();
+    host.start().await;
+    let first = next(&mut requests).await;
+    assert_eq!(first.tick, 1);
+    wait_for_tick(&host, &id, 3).await;
+    // Well inside the 50 ms tick that follows tick 3.
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    let reached = current_tick(&host, &id).await;
+    let landed = tokio::time::Instant::now();
+    first.reply.send(Ok(())).unwrap();
+    let second = next(&mut requests).await;
+    assert_eq!(
+        landed.elapsed(),
+        Duration::ZERO,
+        "the next batch starts when the commit lands"
+    );
+    assert_eq!(second.tick, reached);
+    assert_eq!(current_tick(&host, &id).await, reached);
+    assert_eq!(
+        published_tick(snapshots.recv().await.unwrap()),
+        1,
+        "only the committed tick is published"
+    );
+    // The batch carries every tick after the committed one, exactly once.
+    let ticks: Vec<u64> = second
+        .journal
+        .records()
+        .iter()
+        .filter(|record| {
+            matches!(
+                record,
+                ReplayRecord::Checkpoint { .. } | ReplayRecord::DigestCheckpoint { .. }
+            )
+        })
+        .map(ReplayRecord::tick)
+        .collect();
+    assert_eq!(ticks, (2..=reached).collect::<Vec<_>>());
+    second.reply.send(Ok(())).unwrap();
+    assert_eq!(published_tick(snapshots.recv().await.unwrap()), reached);
+    let third = next(&mut requests).await;
+    assert_eq!(third.journal.records().first().unwrap().tick(), reached + 1);
+    host.stop().await;
+}
+
 #[tokio::test]
 async fn full_tick_window_falls_back_to_serial_backpressure() {
     // 150 ms at 20 Hz: at most three uncommitted ticks.
@@ -492,12 +544,13 @@ async fn full_tick_window_falls_back_to_serial_backpressure() {
     first.reply.send(Ok(())).unwrap();
     let second = next(&mut requests).await;
     assert_eq!(
-        second.tick, 4,
-        "the stalled tick runs once the commit lands"
+        second.tick, 3,
+        "the stalled window's ticks commit as soon as the first commit lands"
     );
+    wait_for_tick(&host, &id, 4).await;
     second.reply.send(Ok(())).unwrap();
     let third = next(&mut requests).await;
-    assert!(third.tick > 4);
+    assert!(third.tick >= 4);
     host.stop().await;
 }
 
