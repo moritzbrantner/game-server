@@ -44,7 +44,18 @@ fn host(timeout: Duration, limit: usize) -> Host {
     host_with(timeout, limit, crate::DEFAULT_MAX_UNCOMMITTED, 2)
 }
 fn host_with(timeout: Duration, limit: usize, window: Duration, players: u8) -> Host {
-    let mut runtime = MatchRuntime::new_with_replay_capture(CounterSimulation::default(), 30);
+    host_from(CounterSimulation::default(), players, |service| {
+        SnapshotPersistence::new(service, timeout, limit)
+            .unwrap()
+            .with_max_uncommitted(window)
+    })
+}
+fn host_from(
+    simulation: CounterSimulation,
+    players: u8,
+    persistence: impl FnOnce(Arc<dyn SnapshotCommitter>) -> SnapshotPersistence,
+) -> Host {
+    let mut runtime = MatchRuntime::new_with_replay_capture(simulation, 30);
     // A multi-player canonical payload exercises the compact digest journal path.
     for player in 1..=players {
         runtime.admit(ReconnectToken([player; 16])).unwrap();
@@ -53,10 +64,7 @@ fn host_with(timeout: Duration, limit: usize, window: Duration, players: u8) -> 
     let mut matches = MatchHost::new(1).unwrap();
     matches.insert(id.clone(), runtime).unwrap();
     let (requests, receiver) = mpsc::unbounded_channel();
-    let persistence =
-        SnapshotPersistence::new(Arc::new(ControlledCommit(requests)), timeout, limit)
-            .unwrap()
-            .with_max_uncommitted(window);
+    let persistence = persistence(Arc::new(ControlledCommit(requests)));
     (
         LiveMatchHost::with_persistence(matches, persistence).unwrap(),
         id,
@@ -788,4 +796,164 @@ async fn slow_commits_keep_the_tick_rate_while_publication_lags_within_the_windo
         serial <= 12,
         "serial commits fall to ~3 Hz ({serial} ticks)"
     );
+}
+
+// Canonical checkpoints beyond the client snapshot wire limit (#105).
+
+/// About 105 KiB of canonical zone state; player projections stay 8 bytes.
+const LARGE_ZONE_BALLAST: usize = 9_000;
+const LARGE_BATCH_BYTES: usize = 16 * 1024 * 1024;
+
+#[test]
+fn checkpoint_snapshot_limit_defaults_generously_and_rejects_out_of_range_values() {
+    let (requests, _) = mpsc::unbounded_channel();
+    let persistence = SnapshotPersistence::new(
+        Arc::new(ControlledCommit(requests)),
+        Duration::from_secs(1),
+        LARGE_BATCH_BYTES,
+    )
+    .unwrap();
+    assert_eq!(
+        persistence.max_checkpoint_snapshot_bytes(),
+        crate::DEFAULT_MAX_CHECKPOINT_SNAPSHOT_BYTES
+    );
+    const {
+        assert!(crate::DEFAULT_MAX_CHECKPOINT_SNAPSHOT_BYTES > crate::MAX_SNAPSHOT_PAYLOAD_BYTES);
+        assert!(
+            crate::DEFAULT_MAX_CHECKPOINT_SNAPSHOT_BYTES
+                <= crate::MAX_CANONICAL_SNAPSHOT_PAYLOAD_BYTES
+        );
+    }
+    let canonical = crate::MAX_CANONICAL_SNAPSHOT_PAYLOAD_BYTES;
+    assert!(
+        persistence
+            .clone()
+            .with_max_checkpoint_snapshot_bytes(0)
+            .is_err()
+    );
+    assert!(
+        persistence
+            .clone()
+            .with_max_checkpoint_snapshot_bytes(canonical + 1)
+            .is_err()
+    );
+    let widest = persistence
+        .with_max_checkpoint_snapshot_bytes(canonical)
+        .unwrap();
+    assert_eq!(widest.max_checkpoint_snapshot_bytes(), canonical);
+}
+
+#[tokio::test]
+async fn checkpoints_beyond_the_client_frame_limit_commit_recover_and_replay() {
+    let (host, id, mut requests) = host_from(
+        CounterSimulation::with_ballast(LARGE_ZONE_BALLAST),
+        2,
+        |service| {
+            SnapshotPersistence::new(service, Duration::from_secs(2), LARGE_BATCH_BYTES).unwrap()
+        },
+    );
+    let hosted = host.get(&id).unwrap();
+    let mut snapshots = hosted.snapshots.subscribe();
+    host.claim().unwrap();
+    host.start().await;
+    let first = next(&mut requests).await;
+    assert!(baseline_snapshot(&first.checkpoint).payload.len() > crate::MAX_SNAPSHOT_PAYLOAD_BYTES);
+    // The pipelined window keeps ticking while the large commit is in flight.
+    wait_for_tick(&host, &id, 3).await;
+    host.submit_host_input(&id, 1, 1, &[9]).await.unwrap();
+    wait_for_tick(&host, &id, 5).await;
+    assert_unpublished(&mut snapshots);
+
+    first.reply.send(Ok(())).unwrap();
+    let publication = tokio::time::timeout(Duration::from_secs(2), snapshots.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    let SnapshotPublication::CommittedPlayers(frames) = &publication else {
+        panic!("expected captured private frames");
+    };
+    assert!(
+        frames
+            .values()
+            .all(|frame| frame.len() <= crate::MAX_SNAPSHOT_FRAME_BYTES),
+        "client frames stay player-scoped and within the wire limit"
+    );
+    assert_eq!(published_tick(publication), 1);
+    let committed = host.checkpoint(&id).await.unwrap();
+    assert_eq!(committed.current_tick, 1);
+
+    let second = next(&mut requests).await;
+    assert!(
+        second.tick >= 5,
+        "a batch carries every tick since the last"
+    );
+    let checkpoint = second.checkpoint.encode().unwrap();
+    assert!(checkpoint.len() > crate::MAX_SNAPSHOT_FRAME_BYTES);
+    assert_eq!(
+        crate::RecoveryImage::decode(&checkpoint).unwrap(),
+        second.checkpoint
+    );
+    // Committed large checkpoint + multi-tick journal recovers and replays to
+    // exactly the next batch's canonical state.
+    let mut recovery = committed.clone();
+    recovery.replay.append_journal(&second.journal).unwrap();
+    recovery.current_tick = second.tick;
+    recovery.sessions = second.checkpoint.sessions.clone();
+    let decoded = crate::RecoveryImage::decode(&recovery.encode().unwrap()).unwrap();
+    crate::verify_replay(CounterSimulation::default(), &decoded.replay).unwrap();
+    let restored =
+        MatchRuntime::restore_from_recovery(CounterSimulation::default(), decoded).unwrap();
+    assert_eq!(
+        restored.snapshot().unwrap(),
+        baseline_snapshot(&second.checkpoint)
+    );
+
+    second.reply.send(Ok(())).unwrap();
+    let publication = tokio::time::timeout(Duration::from_secs(2), snapshots.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(published_tick(publication), second.tick);
+    host.stop().await;
+}
+
+#[tokio::test]
+async fn canonical_checkpoints_over_a_configured_limit_fail_closed_before_storage() {
+    let limited_snapshot = |service: Arc<dyn SnapshotCommitter>| {
+        SnapshotPersistence::new(service, Duration::from_secs(2), LARGE_BATCH_BYTES)
+            .unwrap()
+            .with_max_checkpoint_snapshot_bytes(crate::MAX_SNAPSHOT_PAYLOAD_BYTES)
+            .unwrap()
+    };
+    // The batch byte limit bounds the canonical checkpoint as well.
+    let limited_batch = |service: Arc<dyn SnapshotCommitter>| {
+        SnapshotPersistence::new(service, Duration::from_secs(2), 100_000).unwrap()
+    };
+    for persistence in [
+        &limited_snapshot as &dyn Fn(Arc<dyn SnapshotCommitter>) -> SnapshotPersistence,
+        &limited_batch,
+    ] {
+        let (host, id, mut requests) = host_from(
+            CounterSimulation::with_ballast(LARGE_ZONE_BALLAST),
+            2,
+            persistence,
+        );
+        let hosted = host.get(&id).unwrap();
+        let mut closed = hosted.shutdown.subscribe();
+        let mut snapshots = hosted.snapshots.subscribe();
+        host.claim().unwrap();
+        host.start().await;
+        tokio::time::timeout(Duration::from_secs(2), closed.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(requests.try_recv().is_err(), "storage is never called");
+        assert!(hosted.runtime.lock().await.is_frozen());
+        assert_unpublished(&mut snapshots);
+        assert!(matches!(
+            host.checkpoint(&id).await,
+            Err(crate::LiveHostError::NotCommitted)
+        ));
+        host.stop().await;
+    }
 }

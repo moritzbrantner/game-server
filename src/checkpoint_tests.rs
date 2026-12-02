@@ -9,6 +9,18 @@ use std::collections::BTreeMap;
 pub(crate) struct CounterSimulation {
     tick: u64,
     players: BTreeMap<u32, u64>,
+    /// Zero-identity 12-byte entries of shared zone state in the canonical
+    /// snapshot only, so it can outgrow the client wire limit while player
+    /// projections stay small.
+    ballast: usize,
+}
+impl CounterSimulation {
+    pub(crate) fn with_ballast(entries: usize) -> Self {
+        Self {
+            ballast: entries,
+            ..Self::default()
+        }
+    }
 }
 impl GameSimulation for CounterSimulation {
     fn tick_hz(&self) -> u16 {
@@ -55,6 +67,7 @@ impl GameSimulation for CounterSimulation {
             payload.extend_from_slice(&id.to_be_bytes());
             payload.extend_from_slice(&value.to_be_bytes());
         }
+        payload.resize(payload.len() + self.ballast * 12, 0);
         Ok(SimulationSnapshot::new(self.tick, payload))
     }
     fn snapshot_scope(&self) -> crate::SnapshotScope {
@@ -77,14 +90,21 @@ impl GameSimulation for CounterSimulation {
         }
         let tick = u64::from_be_bytes(bytes[..8].try_into().unwrap());
         let mut players = BTreeMap::new();
+        let mut ballast = 0;
         for entry in bytes[8..].as_chunks::<12>().0 {
             let id = u32::from_be_bytes(entry[..4].try_into().unwrap());
             let value = u64::from_be_bytes(entry[4..].try_into().unwrap());
-            if id == 0 || players.insert(id, value).is_some() {
+            if id == 0 && value == 0 {
+                ballast += 1;
+            } else if id == 0 || ballast != 0 || players.insert(id, value).is_some() {
                 return Err(SimulationError::new("invalid counter identity"));
             }
         }
-        *self = Self { tick, players };
+        *self = Self {
+            tick,
+            players,
+            ballast,
+        };
         Ok(())
     }
 }

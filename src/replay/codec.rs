@@ -36,7 +36,16 @@ pub(super) const PLAYER_BODY_BYTES: usize = 4;
 const COMMAND_FIXED_BODY_BYTES: usize = 4 + 4 + 4;
 const LANE_COMMAND_FIXED_BODY_BYTES: usize = 4 + 1 + 4 + 4;
 const CHECKPOINT_FIXED_BODY_BYTES: usize = 8 + 4;
+/// Largest canonical snapshot payload a replay checkpoint or baseline carries,
+/// independent of the client snapshot wire limit (`MAX_SNAPSHOT_PAYLOAD_BYTES`):
+/// a canonical recovery snapshot grows with the whole match, while client
+/// frames stay player-scoped. Decoding stays bounded by it; a durable host
+/// enforces its own, usually smaller, configured limit at commit time.
+pub const MAX_CANONICAL_SNAPSHOT_PAYLOAD_BYTES: usize = 64 * 1024 * 1024;
+/// Outer bound of every record body except checkpoints and baselines.
 const MAX_REPLAY_BODY_BYTES: usize = CHECKPOINT_FIXED_BODY_BYTES + MAX_SNAPSHOT_PAYLOAD_BYTES;
+const MAX_CHECKPOINT_BODY_BYTES: usize =
+    CHECKPOINT_FIXED_BODY_BYTES + MAX_CANONICAL_SNAPSHOT_PAYLOAD_BYTES;
 
 pub(super) fn encode_records(records: &[ReplayRecord]) -> Result<Vec<u8>, ReplayError> {
     let mut bytes = Vec::new();
@@ -110,10 +119,10 @@ pub(super) fn decode_records(bytes: &[u8]) -> Result<Vec<ReplayRecord>, ReplayEr
         if kind == BASELINE_KIND && !records.is_empty() {
             return Err(ReplayError::InvalidBaseline("baseline must be first"));
         }
-        let maximum = if kind == BASELINE_KIND {
-            MAX_BASELINE_BODY_BYTES
-        } else {
-            MAX_REPLAY_BODY_BYTES
+        let maximum = match kind {
+            BASELINE_KIND => MAX_BASELINE_BODY_BYTES,
+            CHECKPOINT_KIND => MAX_CHECKPOINT_BODY_BYTES,
+            _ => MAX_REPLAY_BODY_BYTES,
         };
         if body_len > maximum {
             return Err(ReplayError::RecordTooLarge(body_len));
@@ -175,9 +184,9 @@ pub(super) fn record_body_len(record: &ReplayRecord) -> Result<usize, ReplayErro
             } + payload.len())
         }
         ReplayRecord::Checkpoint { snapshot } => {
-            if snapshot.payload.len() > MAX_SNAPSHOT_PAYLOAD_BYTES {
+            if snapshot.payload.len() > MAX_CANONICAL_SNAPSHOT_PAYLOAD_BYTES {
                 return Err(ReplayError::PayloadTooLarge {
-                    maximum: MAX_SNAPSHOT_PAYLOAD_BYTES,
+                    maximum: MAX_CANONICAL_SNAPSHOT_PAYLOAD_BYTES,
                     actual: snapshot.payload.len(),
                 });
             }
@@ -259,7 +268,7 @@ fn encode_record(record: &ReplayRecord, output: &mut Vec<u8>) -> Result<(), Repl
             output.extend_from_slice(
                 &u32::try_from(snapshot.payload.len())
                     .map_err(|_| ReplayError::PayloadTooLarge {
-                        maximum: MAX_SNAPSHOT_PAYLOAD_BYTES,
+                        maximum: MAX_CANONICAL_SNAPSHOT_PAYLOAD_BYTES,
                         actual: snapshot.payload.len(),
                     })?
                     .to_be_bytes(),
@@ -386,13 +395,13 @@ fn decode_record(kind: u8, tick: u64, body: &[u8]) -> Result<ReplayRecord, Repla
             let payload_len =
                 usize::try_from(u32::from_be_bytes(field(body, 8)?)).map_err(|_| {
                     ReplayError::PayloadTooLarge {
-                        maximum: MAX_SNAPSHOT_PAYLOAD_BYTES,
+                        maximum: MAX_CANONICAL_SNAPSHOT_PAYLOAD_BYTES,
                         actual: usize::MAX,
                     }
                 })?;
-            if payload_len > MAX_SNAPSHOT_PAYLOAD_BYTES {
+            if payload_len > MAX_CANONICAL_SNAPSHOT_PAYLOAD_BYTES {
                 return Err(ReplayError::PayloadTooLarge {
-                    maximum: MAX_SNAPSHOT_PAYLOAD_BYTES,
+                    maximum: MAX_CANONICAL_SNAPSHOT_PAYLOAD_BYTES,
                     actual: payload_len,
                 });
             }

@@ -1,13 +1,13 @@
 //! Runtime identity watermarks accompanying a simulation-owned canonical checkpoint.
-use crate::protocol::{MAX_SNAPSHOT_PAYLOAD_BYTES, PlayerId, snapshot_hash};
-use crate::replay::{LaneSequences, ReplayError};
+use crate::protocol::{PlayerId, snapshot_hash};
+use crate::replay::{LaneSequences, MAX_CANONICAL_SNAPSHOT_PAYLOAD_BYTES, ReplayError};
 use crate::simulation::SimulationSnapshot;
 use std::collections::BTreeMap;
 
 const PLAYER_BYTES: usize = 12;
 const FIXED_BYTES: usize = 18;
 pub(crate) const MAX_BASELINE_BODY_BYTES: usize =
-    FIXED_BYTES + MAX_SNAPSHOT_PAYLOAD_BYTES + u16::MAX as usize * PLAYER_BYTES;
+    FIXED_BYTES + MAX_CANONICAL_SNAPSHOT_PAYLOAD_BYTES + u16::MAX as usize * PLAYER_BYTES;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ReplayPlayerWatermarks {
@@ -40,9 +40,9 @@ impl ReplayBaseline {
             previous = player.player_id;
         }
         let snapshot = &self.snapshot;
-        if snapshot.payload.len() > MAX_SNAPSHOT_PAYLOAD_BYTES {
+        if snapshot.payload.len() > MAX_CANONICAL_SNAPSHOT_PAYLOAD_BYTES {
             return Err(ReplayError::PayloadTooLarge {
-                maximum: MAX_SNAPSHOT_PAYLOAD_BYTES,
+                maximum: MAX_CANONICAL_SNAPSHOT_PAYLOAD_BYTES,
                 actual: snapshot.payload.len(),
             });
         }

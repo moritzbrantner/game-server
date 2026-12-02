@@ -70,9 +70,9 @@ pub use external_simulation::{
     ExternalSimulationAdapter, ExternalSimulationBridge, ExternalSimulationDescriptor,
     ExternalSimulationError, ExternalSimulationOperation, ExternalSimulationProtocolContract,
     ExternalSimulationRequest, ExternalSimulationResponse, MAX_EXTERNAL_SIMULATION_ERROR_BYTES,
-    MAX_EXTERNAL_SIMULATION_FRAME_BYTES, decode_external_simulation_request,
-    decode_external_simulation_response, encode_external_simulation_request,
-    encode_external_simulation_response,
+    MAX_EXTERNAL_SIMULATION_FRAME_BYTES, MAX_EXTERNAL_SIMULATION_SNAPSHOT_PAYLOAD_BYTES,
+    decode_external_simulation_request, decode_external_simulation_response,
+    encode_external_simulation_request, encode_external_simulation_response,
 };
 pub use match_id::{MAX_MATCH_ID_BYTES, MatchId, MatchIdError};
 pub use protocol::{
@@ -133,8 +133,8 @@ pub use host_transport::{
 pub use live_host::{ColdMatchResolver, LiveHostError, LiveMatchHost, LivePlacementFailure};
 #[cfg(feature = "transport")]
 pub use persistence::{
-    DEFAULT_MAX_UNCOMMITTED, PersistenceError, SnapshotCommitBatch, SnapshotCommitFuture,
-    SnapshotCommitter, SnapshotPersistence,
+    DEFAULT_MAX_CHECKPOINT_SNAPSHOT_BYTES, DEFAULT_MAX_UNCOMMITTED, PersistenceError,
+    SnapshotCommitBatch, SnapshotCommitFuture, SnapshotCommitter, SnapshotPersistence,
 };
 #[cfg(feature = "transport")]
 pub use recovery::{
@@ -142,7 +142,8 @@ pub use recovery::{
 };
 #[cfg(feature = "transport")]
 pub use replay::{
-    REPLAY_FORMAT_VERSION, ReplayError, ReplayLog, ReplayRecord, ReplayVerification, verify_replay,
+    MAX_CANONICAL_SNAPSHOT_PAYLOAD_BYTES, REPLAY_FORMAT_VERSION, ReplayError, ReplayLog,
+    ReplayRecord, ReplayVerification, verify_replay,
 };
 #[cfg(feature = "transport")]
 pub use replay_baseline::{ReplayBaseline, ReplayPlayerWatermarks};

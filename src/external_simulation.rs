@@ -1,11 +1,14 @@
-use crate::protocol::{
-    MAX_COMMAND_PAYLOAD_BYTES, MAX_SNAPSHOT_PAYLOAD_BYTES, PlayerId, snapshot_hash,
-};
+use crate::protocol::{MAX_COMMAND_PAYLOAD_BYTES, PlayerId, snapshot_hash};
 use crate::simulation::{GameSimulation, SimulationError, SimulationSnapshot, SnapshotScope};
 use std::fmt;
 
 pub const EXTERNAL_SIMULATION_PROTOCOL_VERSION: u8 = 1;
 pub const MAX_EXTERNAL_SIMULATION_ERROR_BYTES: usize = 1024;
+/// Largest snapshot payload, canonical or player-scoped, that crosses the
+/// external simulation boundary: protocol version 1 carries its length in a
+/// `u16`. It equals the client snapshot wire limit but is a separate bound;
+/// widening it needs a new protocol version (ADR 0017).
+pub const MAX_EXTERNAL_SIMULATION_SNAPSHOT_PAYLOAD_BYTES: usize = u16::MAX as usize;
 
 const REQUEST_HEADER_BYTES: usize = 2;
 const RESPONSE_HEADER_BYTES: usize = 3;
@@ -15,7 +18,7 @@ const STATUS_OK: u8 = 0;
 const STATUS_ERROR: u8 = 1;
 
 pub const MAX_EXTERNAL_SIMULATION_FRAME_BYTES: usize =
-    SNAPSHOT_RESPONSE_FIXED_BYTES + MAX_SNAPSHOT_PAYLOAD_BYTES;
+    SNAPSHOT_RESPONSE_FIXED_BYTES + MAX_EXTERNAL_SIMULATION_SNAPSHOT_PAYLOAD_BYTES;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ExternalSimulationProtocolContract {
@@ -30,7 +33,7 @@ pub const EXTERNAL_SIMULATION_PROTOCOL_CONTRACT: ExternalSimulationProtocolContr
     ExternalSimulationProtocolContract {
         version: EXTERNAL_SIMULATION_PROTOCOL_VERSION,
         command_payload_bytes: MAX_COMMAND_PAYLOAD_BYTES,
-        snapshot_payload_bytes: MAX_SNAPSHOT_PAYLOAD_BYTES,
+        snapshot_payload_bytes: MAX_EXTERNAL_SIMULATION_SNAPSHOT_PAYLOAD_BYTES,
         error_payload_bytes: MAX_EXTERNAL_SIMULATION_ERROR_BYTES,
         maximum_frame_bytes: MAX_EXTERNAL_SIMULATION_FRAME_BYTES,
     };
@@ -745,9 +748,9 @@ fn encode_snapshot_body(
     snapshot: &SimulationSnapshot,
     output: &mut Vec<u8>,
 ) -> Result<(), ExternalSimulationError> {
-    if snapshot.payload.len() > MAX_SNAPSHOT_PAYLOAD_BYTES {
+    if snapshot.payload.len() > MAX_EXTERNAL_SIMULATION_SNAPSHOT_PAYLOAD_BYTES {
         return Err(ExternalSimulationError::PayloadTooLarge {
-            maximum: MAX_SNAPSHOT_PAYLOAD_BYTES,
+            maximum: MAX_EXTERNAL_SIMULATION_SNAPSHOT_PAYLOAD_BYTES,
             actual: snapshot.payload.len(),
         });
     }
@@ -760,7 +763,7 @@ fn encode_snapshot_body(
     }
     let payload_len = u16::try_from(snapshot.payload.len()).map_err(|_| {
         ExternalSimulationError::PayloadTooLarge {
-            maximum: MAX_SNAPSHOT_PAYLOAD_BYTES,
+            maximum: MAX_EXTERNAL_SIMULATION_SNAPSHOT_PAYLOAD_BYTES,
             actual: snapshot.payload.len(),
         }
     })?;
@@ -796,9 +799,9 @@ fn decode_snapshot_body(bytes: &[u8]) -> Result<SimulationSnapshot, ExternalSimu
             actual: bytes.len(),
         },
     )?));
-    if payload_len > MAX_SNAPSHOT_PAYLOAD_BYTES {
+    if payload_len > MAX_EXTERNAL_SIMULATION_SNAPSHOT_PAYLOAD_BYTES {
         return Err(ExternalSimulationError::PayloadTooLarge {
-            maximum: MAX_SNAPSHOT_PAYLOAD_BYTES,
+            maximum: MAX_EXTERNAL_SIMULATION_SNAPSHOT_PAYLOAD_BYTES,
             actual: payload_len,
         });
     }
