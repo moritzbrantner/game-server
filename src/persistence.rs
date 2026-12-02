@@ -16,9 +16,13 @@ impl fmt::Display for PersistenceError {
 }
 impl Error for PersistenceError {}
 
-/// A single tick's immutable state and newly accepted authoritative replay records.
-/// The checkpoint also carries reconnect/session and per-lane sequence metadata.
-/// Database fencing, grant deduplication and uncertain-commit resolution belong to the consumer.
+/// Immutable state and authoritative replay records of every tick since the
+/// previous committed batch. `journal` is the replay suffix since that batch;
+/// `snapshot` and `checkpoint` are taken at the batch's last tick, which may be
+/// several ticks after the previous batch while a commit was in flight
+/// (ADR 0016). The checkpoint also carries reconnect/session and per-lane
+/// sequence metadata. Database fencing, grant deduplication and
+/// uncertain-commit resolution belong to the consumer.
 #[derive(Debug)]
 pub struct SnapshotCommitBatch {
     pub match_id: MatchId,
@@ -34,16 +38,23 @@ pub trait SnapshotCommitter: Send + Sync + 'static {
     /// Returns success only after the required durable commit. No live runtime is
     /// exposed. The future must propagate cancellation to any owned I/O or workers;
     /// it is dropped on deadline or lifecycle cancellation. Never block the executor.
+    /// At most one commit per match is in flight; batches arrive in tick order.
     fn commit<'a>(&'a self, batch: &'a SnapshotCommitBatch) -> SnapshotCommitFuture<'a>;
 }
+
+/// Default bound on simulation that may run ahead of the last durable commit
+/// (owner decision 2026-12-02: adjustable, one second or longer).
+pub const DEFAULT_MAX_UNCOMMITTED: Duration = Duration::from_secs(1);
 
 #[derive(Clone)]
 pub struct SnapshotPersistence {
     pub(crate) service: Arc<dyn SnapshotCommitter>,
     pub(crate) timeout: Duration,
     pub(crate) max_batch_bytes: usize,
+    pub(crate) max_uncommitted: Duration,
 }
 impl SnapshotPersistence {
+    /// Uses [`DEFAULT_MAX_UNCOMMITTED`]; see [`Self::with_max_uncommitted`].
     pub fn new(
         service: Arc<dyn SnapshotCommitter>,
         timeout: Duration,
@@ -61,8 +72,36 @@ impl SnapshotPersistence {
             service,
             timeout,
             max_batch_bytes,
+            max_uncommitted: DEFAULT_MAX_UNCOMMITTED,
         })
     }
+
+    /// Bounds how far a match may simulate ahead of its last durable commit
+    /// while one commit is in flight: `ceil(window × tick_hz)` ticks, at least
+    /// one (the tick being committed). When that many ticks are uncommitted,
+    /// or the next batch would exceed `max_batch_bytes`, the tick loop waits
+    /// for the in-flight commit (serial backpressure). `Duration::ZERO` keeps
+    /// strictly serial commits. Command and publication latency grows by at
+    /// most this window; nothing uncommitted is ever published.
+    pub fn with_max_uncommitted(mut self, window: Duration) -> Self {
+        self.max_uncommitted = window;
+        self
+    }
+
+    pub fn max_uncommitted(&self) -> Duration {
+        self.max_uncommitted
+    }
+
+    /// The window in ticks of a match running at `tick_hz`.
+    pub fn max_uncommitted_ticks(&self, tick_hz: u16) -> u64 {
+        let ticks = self
+            .max_uncommitted
+            .as_nanos()
+            .saturating_mul(u128::from(tick_hz))
+            .div_ceil(1_000_000_000);
+        u64::try_from(ticks).unwrap_or(u64::MAX).max(1)
+    }
+
     pub(crate) async fn commit(&self, batch: &SnapshotCommitBatch) -> Result<(), PersistenceError> {
         tokio::time::timeout(self.timeout, self.service.commit(batch))
             .await

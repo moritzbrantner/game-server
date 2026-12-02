@@ -215,15 +215,18 @@ impl<S: GameSimulation> MatchRuntime<S> {
     /// returned image is safely stored; capture alone is not a durability commit.
     pub fn checkpoint_replay(&mut self) -> Result<RecoveryImage, RuntimeRecoveryError> {
         let snapshot = self.simulation.snapshot().map_err(RecoveryError::from)?;
-        let image = self.checkpoint_image(snapshot)?;
+        let (image, _) = self.checkpoint_image(snapshot)?;
         self.install_checkpoint(&image);
         Ok(image)
     }
 
+    /// Captures a canonical checkpoint image and validates it with its one
+    /// encode, returning the encoded size alongside so callers never encode
+    /// again just to measure it.
     pub(crate) fn checkpoint_image(
         &self,
         snapshot: SimulationSnapshot,
-    ) -> Result<RecoveryImage, RuntimeRecoveryError> {
+    ) -> Result<(RecoveryImage, usize), RuntimeRecoveryError> {
         if self.persistence_unresolved {
             return Err(RuntimeRecoveryError::PersistenceFailed);
         }
@@ -261,21 +264,36 @@ impl<S: GameSimulation> MatchRuntime<S> {
             replay,
             sessions,
         };
-        let _ = image.encode()?;
-        Ok(image)
+        let encoded_bytes = image.encode()?.len();
+        Ok((image, encoded_bytes))
     }
 
     pub(crate) fn install_checkpoint(&mut self, image: &RecoveryImage) {
         self.replay = Some(image.replay.clone());
     }
+    /// Compacts the in-memory replay onto a newly committed checkpoint while
+    /// keeping every record captured after it (`through` is the replay length
+    /// when that checkpoint was captured), so ticks simulated during the commit
+    /// stay journaled for the next one. Returns the rebased cursor.
+    pub(crate) fn rebase_committed_checkpoint(
+        &mut self,
+        image: &RecoveryImage,
+        through: usize,
+    ) -> usize {
+        let base = image.replay.records().len();
+        if let Some(replay) = &mut self.replay {
+            replay.rebase(&image.replay, through);
+        }
+        base
+    }
+    pub(crate) fn replay_len(&self) -> usize {
+        self.replay
+            .as_ref()
+            .map_or(0, |replay| replay.records().len())
+    }
     pub(crate) fn fail_persistence(&mut self) {
         self.persistence_unresolved = true;
         self.freeze_for_recovery();
-    }
-    pub(crate) fn finish_persistence(&mut self, was_draining: bool) {
-        self.persistence_unresolved = false;
-        self.frozen = false;
-        self.draining = was_draining;
     }
 
     pub(crate) fn replay_suffix(
@@ -287,6 +305,17 @@ impl<S: GameSimulation> MatchRuntime<S> {
             .as_ref()
             .ok_or(RuntimeRecoveryError::ReplayCaptureDisabled)?
             .suffix(from, maximum)
+            .map_err(RecoveryError::from)
+            .map_err(RuntimeRecoveryError::from)
+    }
+
+    /// Encoded size of the journal segment `replay_suffix(from, _)` would
+    /// produce, without copying it.
+    pub(crate) fn replay_suffix_bytes(&self, from: usize) -> Result<usize, RuntimeRecoveryError> {
+        self.replay
+            .as_ref()
+            .ok_or(RuntimeRecoveryError::ReplayCaptureDisabled)?
+            .suffix_bytes(from)
             .map_err(RecoveryError::from)
             .map_err(RuntimeRecoveryError::from)
     }

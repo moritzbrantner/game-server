@@ -1,15 +1,14 @@
 //! Live hosted lifecycle. Consumers supply runtimes; the host owns capacity and retirement fencing.
+mod durable;
 mod suspension;
+use durable::DurableWindow;
 pub use suspension::ColdMatchResolver;
 
-use crate::connection::{
-    SNAPSHOT_CHANNEL_DEPTH, SnapshotPublication, committed_snapshot_publication,
-    snapshot_publication,
-};
+use crate::connection::{SNAPSHOT_CHANNEL_DEPTH, SnapshotPublication, snapshot_publication};
 use crate::runtime::RuntimeError;
 use crate::{
     GameSimulation, MatchHost, MatchId, MatchRuntime, MatchStatus, PersistenceError, RecoveryImage,
-    RuntimeRecoveryError, SnapshotCommitBatch, SnapshotPersistence,
+    RuntimeRecoveryError, SnapshotPersistence,
 };
 use std::{
     collections::BTreeMap,
@@ -21,7 +20,7 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    sync::{Mutex, RwLock, broadcast},
+    sync::{Mutex, RwLock, broadcast, watch},
     task::JoinHandle,
     time::MissedTickBehavior,
 };
@@ -90,6 +89,8 @@ pub(crate) struct HostedMatch<S> {
     pending_suspension: TaskMutex<Option<RecoveryImage>>,
     initial_replay_len: usize,
     committed_checkpoint: TaskMutex<Option<RecoveryImage>>,
+    /// Durable hosts only: whether uncommitted simulation exists (ADR 0016).
+    window: watch::Sender<DurableWindow>,
 }
 impl<S> Drop for HostedMatch<S> {
     fn drop(&mut self) {
@@ -367,7 +368,12 @@ impl<S: GameSimulation> LiveMatchHost<S> {
             .unwrap_or_else(|poison| poison.into_inner())
             .take();
         if let Some(task) = task {
-            task.abort();
+            // A durable tick task settles its in-flight commit (bounded by the
+            // persistence deadline) and publishes nothing more; ticks it had
+            // not yet sent to storage are discarded and the writer is fenced.
+            if !self.has_persistence() {
+                task.abort();
+            }
             let _ = task.await;
         }
         self.inner
@@ -453,6 +459,7 @@ fn hosted<S: GameSimulation>(runtime: MatchRuntime<S>) -> HostedMatch<S> {
         pending_suspension: TaskMutex::new(None),
         initial_replay_len,
         committed_checkpoint: TaskMutex::new(None),
+        window: watch::Sender::new(DurableWindow::Empty),
     }
 }
 fn start_tick<S: GameSimulation>(
@@ -462,73 +469,35 @@ fn start_tick<S: GameSimulation>(
     tick_hz: u16,
     persistence: Option<SnapshotPersistence>,
 ) {
-    let runtime = Arc::clone(&hosted.runtime);
-    let snapshots = hosted.snapshots.clone();
     let id = id.clone();
-    let owner = Arc::downgrade(hosted);
-    let mut cursor = hosted.initial_replay_len;
-    let task = tokio::spawn(async move {
-        let mut ticker =
-            tokio::time::interval(Duration::from_micros(1_000_000 / u64::from(tick_hz)));
-        ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
-        loop {
-            tokio::select! {
-                _ = stop.recv() => return,
-                _ = ticker.tick() => {
-                    let mut runtime = runtime.lock().await;
-                    if let Some(persistence) = &persistence {
-                        if runtime.is_frozen() { continue; }
-                        let committed = async {
-                            let snapshot = runtime.advance_tick().map_err(|error| PersistenceError::new(error.to_string()))?;
-                            let checkpoint = runtime.checkpoint_image(snapshot.clone()).map_err(|error| PersistenceError::new(error.to_string()))?;
-                            let (journal, journal_bytes) = runtime.replay_suffix(cursor, persistence.max_batch_bytes).map_err(|error| PersistenceError::new(error.to_string()))?;
-                            let checkpoint_bytes = checkpoint.encode().map_err(|error| PersistenceError::new(error.to_string()))?.len();
-                            let remaining = persistence.max_batch_bytes.checked_sub(journal_bytes).and_then(|left| left.checked_sub(checkpoint_bytes))
-                                .ok_or_else(|| PersistenceError::new("persistence batch exceeds configured byte limit"))?;
-                            let publication = committed_snapshot_publication(&runtime, snapshot.clone(), checkpoint.sessions.sessions.iter().map(|session| session.player_id), remaining)
-                                .map_err(PersistenceError::new)?;
-                            let batch = SnapshotCommitBatch { match_id: id.clone(), snapshot, journal, checkpoint };
-                            // Serial backpressure: synchronous simulation has returned.
-                            // Keep mutation fenced while cancellation-aware storage runs.
-                            let was_draining = runtime.is_draining();
-                            // Pessimistically fence before await: cancellation or a
-                            // callback panic cannot leave an unfenced, uncommitted writer.
-                            runtime.fail_persistence();
-                            persistence.commit(&batch).await?;
-                            runtime.finish_persistence(was_draining);
-                            runtime.install_checkpoint(&batch.checkpoint);
-                            cursor = batch.checkpoint.replay.records().len();
-                            let hosted = owner.upgrade().ok_or_else(|| PersistenceError::new("host was dropped during commit"))?;
-                            *hosted.committed_checkpoint.lock().unwrap_or_else(|poison| poison.into_inner()) = Some(batch.checkpoint);
-                            Ok::<_, PersistenceError>((hosted.retired.load(Ordering::Acquire), publication))
-                        }.await;
-                        match committed {
-                            Ok((false, publication)) => { let _ = snapshots.send(publication); },
-                            Ok((true, _)) => return,
-                            Err(error) => {
-                                runtime.fail_persistence();
-                                if let Some(hosted) = owner.upgrade() {
-                                    let _ = hosted.shutdown.send(());
-                                }
-                                eprintln!("persistence_commit_failed match={id} tick={} error={error}", runtime.current_tick());
-                                return;
-                            }
+    let task = if let Some(persistence) = persistence {
+        tokio::spawn(durable::run(id, hosted, stop, tick_hz, persistence))
+    } else {
+        let runtime = Arc::clone(&hosted.runtime);
+        let snapshots = hosted.snapshots.clone();
+        tokio::spawn(async move {
+            let mut ticker =
+                tokio::time::interval(Duration::from_micros(1_000_000 / u64::from(tick_hz)));
+            ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
+            loop {
+                tokio::select! {
+                    _ = stop.recv() => return,
+                    _ = ticker.tick() => {
+                        let mut runtime = runtime.lock().await;
+                        let scope = runtime.snapshot_scope();
+                        match runtime.advance_tick() {
+                            Ok(snapshot) => match snapshot_publication(scope, snapshot) {
+                                Ok(publication) => { let _ = snapshots.send(publication); },
+                                Err(error) => eprintln!("snapshot encoding failed for match {id}: {error}"),
+                            },
+                            Err(RuntimeError::Frozen) => {},
+                            Err(error) => eprintln!("authoritative tick failed for match {id}: {error}"),
                         }
-                        continue;
-                    }
-                    let scope = runtime.snapshot_scope();
-                    match runtime.advance_tick() {
-                        Ok(snapshot) => match snapshot_publication(scope, snapshot) {
-                            Ok(publication) => { let _ = snapshots.send(publication); },
-                            Err(error) => eprintln!("snapshot encoding failed for match {id}: {error}"),
-                        },
-                        Err(RuntimeError::Frozen) => {},
-                        Err(error) => eprintln!("authoritative tick failed for match {id}: {error}"),
                     }
                 }
             }
-        }
-    });
+        })
+    };
     *hosted
         .tick_task
         .lock()

@@ -100,6 +100,31 @@ impl ReplayLog {
         Ok(())
     }
 
+    /// Encoded size of `suffix(from, _)`'s journal segment, header included.
+    pub(crate) fn suffix_bytes(&self, from: usize) -> Result<usize, ReplayError> {
+        let records = self
+            .records
+            .get(from..)
+            .ok_or(ReplayError::InvalidBaseline(
+                "journal cursor exceeds replay",
+            ))?;
+        let mut byte_length = REPLAY_HEADER_BYTES;
+        for record in records {
+            byte_length = byte_length
+                .checked_add(RECORD_HEADER_BYTES + record_body_len(record)?)
+                .ok_or(ReplayError::RecordTooLarge(usize::MAX))?;
+        }
+        Ok(byte_length)
+    }
+
+    /// Replaces `records[..through]` with `baseline`'s records and keeps the
+    /// later records: the committed prefix collapses onto its checkpoint.
+    pub(crate) fn rebase(&mut self, baseline: &ReplayLog, through: usize) {
+        let through = through.min(self.records.len());
+        self.records
+            .splice(..through, baseline.records.iter().cloned());
+    }
+
     pub(crate) fn suffix(&self, from: usize, maximum: usize) -> Result<(Self, usize), ReplayError> {
         let records = self
             .records

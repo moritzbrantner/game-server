@@ -133,8 +133,8 @@ pub use host_transport::{
 pub use live_host::{ColdMatchResolver, LiveHostError, LiveMatchHost, LivePlacementFailure};
 #[cfg(feature = "transport")]
 pub use persistence::{
-    PersistenceError, SnapshotCommitBatch, SnapshotCommitFuture, SnapshotCommitter,
-    SnapshotPersistence,
+    DEFAULT_MAX_UNCOMMITTED, PersistenceError, SnapshotCommitBatch, SnapshotCommitFuture,
+    SnapshotCommitter, SnapshotPersistence,
 };
 #[cfg(feature = "transport")]
 pub use recovery::{
