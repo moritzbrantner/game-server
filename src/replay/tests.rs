@@ -346,3 +346,64 @@ fn replay_allows_gaps_in_allocated_ids_and_command_sequences() {
         6
     );
 }
+
+#[test]
+fn canonical_checkpoints_have_their_own_bound_apart_from_the_client_wire_limit() {
+    use crate::{MAX_CANONICAL_SNAPSHOT_PAYLOAD_BYTES, MAX_SNAPSHOT_PAYLOAD_BYTES};
+    // The client snapshot wire limit and the external simulation wire are unchanged.
+    assert_eq!(MAX_SNAPSHOT_PAYLOAD_BYTES, u16::MAX as usize);
+    assert!(
+        crate::encode_snapshot(&crate::SnapshotFrame {
+            tick: 1,
+            state_hash: 0,
+            payload: vec![0; MAX_SNAPSHOT_PAYLOAD_BYTES + 1],
+        })
+        .is_err()
+    );
+    assert_eq!(
+        crate::EXTERNAL_SIMULATION_PROTOCOL_CONTRACT.snapshot_payload_bytes,
+        u16::MAX as usize
+    );
+
+    // A canonical checkpoint above the client limit round-trips.
+    let mut log = ReplayLog::default();
+    log.append(ReplayRecord::Checkpoint {
+        snapshot: SimulationSnapshot::new(7, vec![3; MAX_SNAPSHOT_PAYLOAD_BYTES * 2]),
+    });
+    assert_eq!(ReplayLog::decode(&log.encode().unwrap()).unwrap(), log);
+
+    // Above the canonical ceiling it fails closed on encode...
+    let mut over = ReplayLog::default();
+    over.append(ReplayRecord::Checkpoint {
+        snapshot: SimulationSnapshot {
+            tick: 7,
+            state_hash: 0,
+            payload: vec![0; MAX_CANONICAL_SNAPSHOT_PAYLOAD_BYTES + 1],
+        },
+    });
+    assert!(matches!(
+        over.encode(),
+        Err(ReplayError::PayloadTooLarge { maximum, .. })
+            if maximum == MAX_CANONICAL_SNAPSHOT_PAYLOAD_BYTES
+    ));
+    // ...and on decode from the record header, before reading its body.
+    let header = |kind: u8, body_len: usize| {
+        let mut bytes = b"GSRP".to_vec();
+        bytes.push(LEGACY_REPLAY_FORMAT_VERSION);
+        bytes.push(kind);
+        bytes.extend_from_slice(&7_u64.to_be_bytes());
+        bytes.extend_from_slice(&u32::try_from(body_len).unwrap().to_be_bytes());
+        bytes
+    };
+    let checkpoint_body = 8 + 4 + MAX_CANONICAL_SNAPSHOT_PAYLOAD_BYTES + 1;
+    assert_eq!(
+        ReplayLog::decode(&header(4, checkpoint_body)),
+        Err(ReplayError::RecordTooLarge(checkpoint_body))
+    );
+    // Other records keep their previous bound.
+    let command_body = 8 + 4 + MAX_SNAPSHOT_PAYLOAD_BYTES + 1;
+    assert_eq!(
+        ReplayLog::decode(&header(2, command_body)),
+        Err(ReplayError::RecordTooLarge(command_body))
+    );
+}

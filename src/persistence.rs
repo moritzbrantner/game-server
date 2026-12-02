@@ -46,12 +46,20 @@ pub trait SnapshotCommitter: Send + Sync + 'static {
 /// (owner decision 2026-12-02: adjustable, one second or longer).
 pub const DEFAULT_MAX_UNCOMMITTED: Duration = Duration::from_secs(1);
 
+/// Default limit on the canonical snapshot payload a committed checkpoint
+/// carries. It is independent of the 64 KiB client snapshot wire limit
+/// (`MAX_SNAPSHOT_PAYLOAD_BYTES`): the canonical recovery snapshot grows with
+/// the whole match, client frames stay player-scoped. Every batch is still
+/// bounded by `max_batch_bytes` as well.
+pub const DEFAULT_MAX_CHECKPOINT_SNAPSHOT_BYTES: usize = 8 * 1024 * 1024;
+
 #[derive(Clone)]
 pub struct SnapshotPersistence {
     pub(crate) service: Arc<dyn SnapshotCommitter>,
     pub(crate) timeout: Duration,
     pub(crate) max_batch_bytes: usize,
     pub(crate) max_uncommitted: Duration,
+    pub(crate) max_checkpoint_snapshot_bytes: usize,
 }
 impl SnapshotPersistence {
     /// Uses [`DEFAULT_MAX_UNCOMMITTED`]; see [`Self::with_max_uncommitted`].
@@ -73,7 +81,32 @@ impl SnapshotPersistence {
             timeout,
             max_batch_bytes,
             max_uncommitted: DEFAULT_MAX_UNCOMMITTED,
+            max_checkpoint_snapshot_bytes: DEFAULT_MAX_CHECKPOINT_SNAPSHOT_BYTES,
         })
+    }
+
+    /// Limits the canonical snapshot payload of each committed checkpoint
+    /// (default [`DEFAULT_MAX_CHECKPOINT_SNAPSHOT_BYTES`]). A batch whose
+    /// canonical snapshot exceeds it fails closed before storage is called,
+    /// exactly like an exceeded `max_batch_bytes`. Rejects zero and values
+    /// above [`crate::MAX_CANONICAL_SNAPSHOT_PAYLOAD_BYTES`], the most the
+    /// replay and recovery formats decode.
+    pub fn with_max_checkpoint_snapshot_bytes(
+        mut self,
+        bytes: usize,
+    ) -> Result<Self, PersistenceError> {
+        if bytes == 0 || bytes > crate::MAX_CANONICAL_SNAPSHOT_PAYLOAD_BYTES {
+            return Err(PersistenceError::new(format!(
+                "checkpoint snapshot limit must be between 1 and {} bytes",
+                crate::MAX_CANONICAL_SNAPSHOT_PAYLOAD_BYTES
+            )));
+        }
+        self.max_checkpoint_snapshot_bytes = bytes;
+        Ok(self)
+    }
+
+    pub fn max_checkpoint_snapshot_bytes(&self) -> usize {
+        self.max_checkpoint_snapshot_bytes
     }
 
     /// Bounds how far a match may simulate ahead of its last durable commit

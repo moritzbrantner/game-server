@@ -125,6 +125,13 @@ impl<S: GameSimulation> Pipeline<S> {
     ) -> Result<(), PersistenceError> {
         let failure = |error: &dyn std::fmt::Display| PersistenceError::new(error.to_string());
         let limit = self.persistence.max_batch_bytes;
+        let snapshot_limit = self.persistence.max_checkpoint_snapshot_bytes;
+        if snapshot.payload.len() > snapshot_limit {
+            return Err(PersistenceError::new(format!(
+                "canonical checkpoint snapshot of {} bytes exceeds configured limit of {snapshot_limit}",
+                snapshot.payload.len()
+            )));
+        }
         let (checkpoint, checkpoint_bytes) = runtime
             .checkpoint_image(snapshot.clone())
             .map_err(|error| failure(&error))?;
