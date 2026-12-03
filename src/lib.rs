@@ -45,6 +45,8 @@ mod replay_baseline;
 #[cfg(feature = "transport")]
 pub mod runtime;
 #[cfg(feature = "transport")]
+pub mod runtime_measurements;
+#[cfg(feature = "transport")]
 pub mod transport;
 
 pub use browser::{
