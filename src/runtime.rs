@@ -159,6 +159,10 @@ impl<S: GameSimulation> MatchRuntime<S> {
         self
     }
 
+    pub(crate) fn measurements(&self) -> Option<&RuntimeMeasurements> {
+        self.measurements.as_ref()
+    }
+
     /// Read-only view of the hosted simulation for trusted, game-specific
     /// queries under the runtime lock (for example capturing durable records
     /// between ticks without a canonical snapshot round trip). Mutation still
@@ -363,6 +367,13 @@ impl<S: GameSimulation> MatchRuntime<S> {
     }
 
     pub fn admit(&mut self, token: ReconnectToken) -> Result<SessionLease, RuntimeError> {
+        let measurements = self.measurements.clone();
+        RuntimeMeasurements::time_cpu(measurements.as_ref(), RuntimeTiming::Admission, || {
+            self.admit_inner(token)
+        })
+    }
+
+    fn admit_inner(&mut self, token: ReconnectToken) -> Result<SessionLease, RuntimeError> {
         if self.frozen {
             return Err(RuntimeError::Frozen);
         }
@@ -384,6 +395,17 @@ impl<S: GameSimulation> MatchRuntime<S> {
     }
 
     pub fn reconnect(
+        &mut self,
+        previous_token: ReconnectToken,
+        replacement_token: ReconnectToken,
+    ) -> Result<SessionLease, RuntimeError> {
+        let measurements = self.measurements.clone();
+        RuntimeMeasurements::time_cpu(measurements.as_ref(), RuntimeTiming::Reconnect, || {
+            self.reconnect_inner(previous_token, replacement_token)
+        })
+    }
+
+    fn reconnect_inner(
         &mut self,
         previous_token: ReconnectToken,
         replacement_token: ReconnectToken,
@@ -540,8 +562,10 @@ impl<S: GameSimulation> MatchRuntime<S> {
                 actual: payload.len(),
             });
         }
-        self.simulation
-            .apply_lane_command(player_id, lane, sequence, payload)?;
+        RuntimeMeasurements::time_cpu(self.measurements.as_ref(), RuntimeTiming::Command, || {
+            self.simulation
+                .apply_lane_command(player_id, lane, sequence, payload)
+        })?;
         if let Some(sequences) = self.last_sequences.get_mut(&player_id) {
             sequences.set(lane, sequence);
         }
@@ -582,7 +606,7 @@ impl<S: GameSimulation> MatchRuntime<S> {
                 player_id,
             });
         }
-        RuntimeMeasurements::time(
+        RuntimeMeasurements::time_cpu(
             self.measurements.as_ref(),
             RuntimeTiming::SimulationTick,
             || self.simulation.advance_tick(),
@@ -604,7 +628,7 @@ impl<S: GameSimulation> MatchRuntime<S> {
     }
 
     pub fn snapshot(&self) -> Result<SimulationSnapshot, RuntimeError> {
-        Ok(RuntimeMeasurements::time(
+        Ok(RuntimeMeasurements::time_cpu(
             self.measurements.as_ref(),
             RuntimeTiming::CanonicalSnapshot,
             || self.simulation.snapshot(),
@@ -612,7 +636,7 @@ impl<S: GameSimulation> MatchRuntime<S> {
     }
 
     pub fn snapshot_for(&self, player_id: PlayerId) -> Result<SimulationSnapshot, RuntimeError> {
-        Ok(RuntimeMeasurements::time(
+        Ok(RuntimeMeasurements::time_cpu(
             self.measurements.as_ref(),
             RuntimeTiming::PlayerProjection,
             || {

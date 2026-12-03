@@ -57,3 +57,13 @@ These are batch-median measurements from the two versioned receipts, using the s
 Replay verification is intentionally more expensive because it now enforces identity and sequence invariants. All medians in this controlled comparison are within the committed regression limits. The small tick/recovery differences should not be treated as established speedups; the verification p95 also remains noisy. The clearest improvements are the large reductions in command ingestion, broadcast fan-out, and encoding work.
 
 The `*-unpinned.json` receipts preserve the earlier failed comparison, made during heavy CPU contention. It flagged replay verification and recovery regressions. Diagnostics observed a load average around 31 on 16 allowed CPUs, and the subsequent per-CPU sample showed 86–100% utilization. That finding prompted one comparison with both versions pinned to the same CPU; it did not change the regression thresholds. The older receipts use the earlier runner fingerprint and are retained for investigation, not mixed into the final comparison.
+
+## Runtime measurement overhead
+
+```sh
+cargo test --locked --release --lib benchmark_runtime_attribution -- --ignored --nocapture
+```
+
+This optional comparison alternates 1,024-tick batches of an identical 16-player demo simulation. Measurement is off in one runtime and records local and aggregate windows in the other. The reported medians cover adapter execution and canonical snapshot construction. They exclude live network I/O, persistence, and exporter work. The benchmark has no timing assertions.
+
+On an AMD Ryzen 7 5700X pinned to CPU 7, Linux and rustc 1.100.1, the release test measured 309.3 ns per tick with measurement off and 2,810.0 ns with local and aggregate windows enabled. The observed cost for this small simulation was about 2.5 µs per tick and includes Linux thread CPU clock reads. Shared host collectors can add contention at higher match counts. The policy revision for these checks was `d3f519264c4de4f086d19a1c704de47fba37c5a4`.

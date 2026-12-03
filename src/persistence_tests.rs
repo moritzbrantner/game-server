@@ -79,6 +79,156 @@ async fn next(receiver: &mut mpsc::UnboundedReceiver<Pending>) -> Pending {
 }
 
 #[tokio::test]
+async fn live_client_distinguishes_storage_wait_from_tick_and_transport_work() {
+    use crate::connection::{AdmissionRequest, ConnectionState, handle_connection};
+    use crate::control::RejectControlService;
+    use crate::protocol::{WELCOME_BYTES, decode_welcome};
+    use crate::runtime_measurements::{
+        RuntimeCounter, RuntimeMeasurements, RuntimeQueue, RuntimeTiming,
+    };
+    use std::net::{Ipv4Addr, SocketAddr};
+    use std::time::Instant;
+    use tokio::sync::Semaphore;
+    use wtransport::{ClientConfig, Endpoint, Identity, ServerConfig, VarInt};
+
+    let aggregate = RuntimeMeasurements::default();
+    let runtime = MatchRuntime::new_with_replay_capture(CounterSimulation::default(), 30)
+        .with_measurements(aggregate.match_scope());
+    let id = MatchId::new("observed").unwrap();
+    let mut matches = MatchHost::new(1).unwrap();
+    matches.insert(id.clone(), runtime).unwrap();
+    let (requests, mut pending) = mpsc::unbounded_channel();
+    let persistence = SnapshotPersistence::new(
+        Arc::new(ControlledCommit(requests)),
+        Duration::from_secs(2),
+        1_000_000,
+    )
+    .unwrap()
+    .with_max_uncommitted(Duration::ZERO);
+    let host = LiveMatchHost::with_persistence(matches, persistence).unwrap();
+    let hosted = host.get(&id).unwrap();
+    let state = ConnectionState {
+        measurements: host.match_measurements(&id),
+        runtime: Arc::clone(&hosted.runtime),
+        snapshots: hosted.snapshots.clone(),
+        shutdown: hosted.shutdown.clone(),
+        control: Arc::new(RejectControlService),
+        control_handlers: Arc::new(Semaphore::new(1)),
+        admission_gate: None,
+    };
+
+    let identity = Identity::self_signed(["127.0.0.1"]).unwrap();
+    let hash = identity.certificate_chain().as_slice()[0].hash();
+    let server = Endpoint::server(
+        ServerConfig::builder()
+            .with_bind_address(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+            .with_identity(identity)
+            .build(),
+    )
+    .unwrap();
+    let port = server.local_addr().unwrap().port();
+    let server_task = tokio::spawn(async move {
+        let connection = server.accept().await.await.unwrap().accept().await.unwrap();
+        handle_connection(connection, state, AdmissionRequest::New)
+            .await
+            .unwrap();
+    });
+    let client = Endpoint::client(
+        ClientConfig::builder()
+            .with_bind_default()
+            .with_server_certificate_hashes([hash])
+            .build(),
+    )
+    .unwrap();
+    let wait = tokio::time::timeout(Duration::from_secs(5), async {
+        let connection = client
+            .connect(format!("https://127.0.0.1:{port}/game"))
+            .await
+            .unwrap();
+        let mut welcome_stream = connection.accept_uni().await.unwrap();
+        let mut welcome = [0; WELCOME_BYTES];
+        welcome_stream.read_exact(&mut welcome).await.unwrap();
+        assert_eq!(decode_welcome(&welcome).unwrap().player_id, 1);
+        host.claim().unwrap();
+        host.start().await;
+        let first = next(&mut pending).await;
+        assert_eq!(first.tick, 1);
+        let started = Instant::now();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(125), connection.receive_datagram())
+                .await
+                .is_err(),
+            "durable snapshots must stay private until storage confirms them"
+        );
+        let withheld = started.elapsed();
+        first.reply.send(Ok(())).unwrap();
+        let datagram = connection.receive_datagram().await.unwrap();
+        let snapshot = crate::decode_snapshot(&datagram).unwrap();
+        assert_eq!(snapshot.tick, 1);
+        assert_eq!(snapshot.payload, 1_u64.to_be_bytes());
+        let second = next(&mut pending).await;
+        assert_eq!(second.tick, 2);
+        second.reply.send(Ok(())).unwrap();
+        connection.close(VarInt::from_u32(0), b"done");
+        server_task.await.unwrap();
+        withheld
+    })
+    .await
+    .expect("client receives the first committed snapshot");
+
+    let windows = host.match_measurements(&id).unwrap().snapshot();
+    for timing in [
+        RuntimeTiming::Admission,
+        RuntimeTiming::SimulationTick,
+        RuntimeTiming::SchedulerLag,
+        RuntimeTiming::CanonicalSnapshot,
+        RuntimeTiming::PlayerProjection,
+        RuntimeTiming::SnapshotEncoding,
+        RuntimeTiming::SnapshotPublication,
+        RuntimeTiming::TransportEnqueue,
+        RuntimeTiming::CheckpointCapture,
+        RuntimeTiming::JournalCapture,
+        RuntimeTiming::CommitQueueAge,
+        RuntimeTiming::CommitBackpressure,
+        RuntimeTiming::RuntimeLockWait,
+        RuntimeTiming::RuntimeLockHeld,
+    ] {
+        assert!(
+            windows.iter().any(|window| window.timing(timing).count > 0),
+            "{timing:?}"
+        );
+    }
+    let aggregate_windows = aggregate.snapshot();
+    for windows in [&windows, &aggregate_windows] {
+        assert!(windows.iter().any(|window| u128::from(
+            window.timing(RuntimeTiming::CommitElapsed).max_ns
+        ) >= wait.as_nanos()));
+        assert!(
+            windows
+                .iter()
+                .any(|window| window.queue(RuntimeQueue::UncommittedTicks).max >= 1)
+        );
+        assert!(
+            windows
+                .iter()
+                .all(|window| window.cpu(RuntimeTiming::CommitElapsed).count == 0)
+        );
+        assert!(
+            windows
+                .iter()
+                .any(|window| window.count(RuntimeCounter::MissedDeadlines) > 0)
+        );
+    }
+    #[cfg(target_os = "linux")]
+    assert!(
+        windows
+            .iter()
+            .any(|window| window.cpu(RuntimeTiming::SimulationTick).count > 0)
+    );
+    host.stop().await;
+}
+
+#[tokio::test]
 async fn serial_window_gates_ticks_publication_and_checkpoint_visibility() {
     // A zero window keeps strictly serial commits: no later tick advances
     // while one is in flight, so the next batch carries exactly one tick.

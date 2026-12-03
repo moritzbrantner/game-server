@@ -37,7 +37,7 @@ default = ["transport"]
 # The native host: WebTransport serving, match hosting, replay and recovery.
 # Without it the crate is the client wire layer (frame codecs, snapshot
 # reassembly, browser routes, control frames) and builds for wasm32-unknown-unknown.
-transport = ["dep:ring", "dep:tokio", "dep:wtransport"]
+transport = ["dep:ring", "dep:rustix", "dep:tokio", "dep:wtransport"]
 # Browser WebTransport client adapter (wasm32 in a browser), usable with
 # `default-features = false`. Binds WebTransport directly with wasm-bindgen,
 # so consumers need no `--cfg=web_sys_unstable_apis`.
@@ -62,6 +62,9 @@ url = "2.5.8"
 wasm-bindgen = { version = "0.2.129", optional = true }
 wasm-bindgen-futures = { version = "0.4.80", optional = true }
 wtransport = { version = "0.7.2", optional = true, default-features = false, features = ["quinn", "ring"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+rustix = { version = "1.1.6", features = ["time"], optional = true }
 
 [dev-dependencies]
 # Self-signed identities let tests run real WebTransport sessions on loopback.

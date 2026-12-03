@@ -1,5 +1,6 @@
 //! Opt-in, release-only measurements of real runtime paths. See benchmarks/README.md.
 use crate::connection::{SnapshotPublication, snapshot_publication};
+use crate::runtime_measurements::RuntimeMeasurements;
 use crate::{
     DemoSimulation, GameSimulation, MatchRuntime, PlayerId, ReconnectToken, SimulationError,
     SimulationSnapshot, SnapshotScope, encode_demo_command, verify_replay,
@@ -69,6 +70,53 @@ impl GameSimulation for PayloadSimulation {
 }
 
 #[test]
+#[ignore = "opt-in benchmark: run benchmark_runtime_attribution with --release --ignored --nocapture"]
+#[allow(
+    clippy::assertions_on_constants,
+    reason = "This benchmark requires an optimized build"
+)]
+fn benchmark_runtime_attribution() {
+    assert!(!cfg!(debug_assertions), "benchmarks require --release");
+    let mut disabled = MatchRuntime::new(DemoSimulation::new(), 10);
+    let aggregate = RuntimeMeasurements::default();
+    let mut enabled =
+        MatchRuntime::new(DemoSimulation::new(), 10).with_measurements(aggregate.match_scope());
+    for runtime in [&mut disabled, &mut enabled] {
+        for id in 1..=16 {
+            runtime.admit(ReconnectToken([id; 16])).unwrap();
+        }
+    }
+    let batch = |runtime: &mut MatchRuntime<DemoSimulation>| {
+        let started = Instant::now();
+        for _ in 0..1024 {
+            black_box(runtime.advance_tick().unwrap());
+        }
+        started.elapsed().as_nanos() as f64 / 1024.0
+    };
+    let mut disabled_samples = Vec::with_capacity(SAMPLES);
+    let mut enabled_samples = Vec::with_capacity(SAMPLES);
+    for index in 0..WARMUP_BATCHES + SAMPLES {
+        let (off, on) = if index % 2 == 0 {
+            (batch(&mut disabled), batch(&mut enabled))
+        } else {
+            let on = batch(&mut enabled);
+            (batch(&mut disabled), on)
+        };
+        if index >= WARMUP_BATCHES {
+            disabled_samples.push(off);
+            enabled_samples.push(on);
+        }
+    }
+    for (mode, mut samples) in [("off", disabled_samples), ("on", enabled_samples)] {
+        samples.sort_unstable_by(f64::total_cmp);
+        println!(
+            "runtime_attribution mode={mode} median_ns_per_tick={:.1}",
+            samples[SAMPLES / 2]
+        );
+    }
+}
+
+#[test]
 #[ignore = "opt-in benchmark: python3 benchmarks/run.py --output target/benchmarks/current.json"]
 #[allow(
     clippy::assertions_on_constants,
@@ -100,6 +148,7 @@ fn benchmark_hot_paths() {
     let publication = snapshot_publication(
         SnapshotScope::Shared,
         SimulationSnapshot::new(7, vec![42; 1024]),
+        None,
     )
     .unwrap();
     let (sender, _) = broadcast::channel::<SnapshotPublication>(1);

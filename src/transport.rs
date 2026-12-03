@@ -5,6 +5,7 @@ use crate::connection::{
 use crate::control::{ControlService, RejectControlService};
 use crate::recovery::RecoveryImage;
 use crate::runtime::{MatchRuntime, RuntimeError};
+use crate::runtime_measurements::{RuntimeMeasurements, RuntimeTiming};
 use crate::session::ReconnectToken;
 use crate::simulation::GameSimulation;
 use std::error::Error;
@@ -124,7 +125,54 @@ pub async fn serve_with_control_and_shutdown<S, C>(
     control: C,
     reconnect_grace_ticks: u64,
     config: WebTransportConfig,
+    shutdown_requests: mpsc::Receiver<()>,
+) -> Result<(), TransportError>
+where
+    S: GameSimulation,
+    C: ControlService,
+{
+    serve_inner(
+        simulation,
+        control,
+        reconnect_grace_ticks,
+        config,
+        shutdown_requests,
+        None,
+    )
+    .await
+}
+
+/// Serves a single match with opt-in runtime measurements.
+pub async fn serve_measured_with_control_and_shutdown<S, C>(
+    simulation: S,
+    control: C,
+    reconnect_grace_ticks: u64,
+    config: WebTransportConfig,
+    shutdown_requests: mpsc::Receiver<()>,
+    measurements: RuntimeMeasurements,
+) -> Result<(), TransportError>
+where
+    S: GameSimulation,
+    C: ControlService,
+{
+    serve_inner(
+        simulation,
+        control,
+        reconnect_grace_ticks,
+        config,
+        shutdown_requests,
+        Some(measurements),
+    )
+    .await
+}
+
+async fn serve_inner<S, C>(
+    simulation: S,
+    control: C,
+    reconnect_grace_ticks: u64,
+    config: WebTransportConfig,
     mut shutdown_requests: mpsc::Receiver<()>,
+    measurements: Option<RuntimeMeasurements>,
 ) -> Result<(), TransportError>
 where
     S: GameSimulation,
@@ -150,15 +198,19 @@ where
     let endpoint = Endpoint::server(server_config)
         .map_err(|error| TransportError::Endpoint(error.to_string()))?;
 
-    let runtime = build_runtime(
+    let mut runtime = build_runtime(
         simulation,
         reconnect_grace_ticks,
         config.recovery_path.as_deref(),
     )?;
+    if let Some(measurements) = &measurements {
+        runtime = runtime.with_measurements(measurements.clone());
+    }
     let tick_hz = runtime.tick_hz();
     let (snapshots, _) = broadcast::channel::<SnapshotPublication>(SNAPSHOT_CHANNEL_DEPTH);
     let (shutdown, _) = broadcast::channel::<()>(1);
     let state = ServerState {
+        measurements,
         runtime: Arc::new(Mutex::new(runtime)),
         control: Arc::new(control),
         control_handlers: Arc::new(Semaphore::new(MAX_CONCURRENT_CONTROL_HANDLERS)),
@@ -323,13 +375,16 @@ pub(crate) fn spawn_tick_loop<S: GameSimulation>(
 ) -> JoinSet<()> {
     let mut tasks = JoinSet::new();
     tasks.spawn(async move {
-        let mut ticker =
-            tokio::time::interval(Duration::from_micros(1_000_000_u64 / u64::from(tick_hz)));
+        let interval = Duration::from_micros(1_000_000_u64 / u64::from(tick_hz));
+        let mut ticker = tokio::time::interval(interval);
         ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
         loop {
-            ticker.tick().await;
+            let deadline = ticker.tick().await;
+            if let Some(measurements) = &state.measurements {
+                measurements.scheduled(deadline, interval);
+            }
             let (scope, snapshot) = {
-                let mut runtime = state.runtime.lock().await;
+                let mut runtime = state.lock_runtime().await;
                 let snapshot = match runtime.advance_tick() {
                     Ok(snapshot) => snapshot,
                     Err(RuntimeError::Frozen) => continue,
@@ -341,9 +396,15 @@ pub(crate) fn spawn_tick_loop<S: GameSimulation>(
                 let scope = runtime.snapshot_scope();
                 (scope, snapshot)
             };
-            match snapshot_publication(scope, snapshot) {
+            match snapshot_publication(scope, snapshot, state.measurements.as_ref()) {
                 Ok(publication) => {
-                    let _ = state.snapshots.send(publication);
+                    RuntimeMeasurements::time(
+                        state.measurements.as_ref(),
+                        RuntimeTiming::SnapshotPublication,
+                        || {
+                            let _ = state.snapshots.send(publication);
+                        },
+                    );
                 }
                 Err(error) => eprintln!("snapshot encoding failed: {error}"),
             }
@@ -434,6 +495,7 @@ mod tests {
         let (snapshots, mut published) = broadcast::channel(SNAPSHOT_CHANNEL_DEPTH);
         let (shutdown, _) = broadcast::channel(1);
         let state = ServerState {
+            measurements: None,
             runtime: Arc::new(Mutex::new(MatchRuntime::new(DemoSimulation::new(), 10))),
             control: Arc::new(RejectControlService),
             control_handlers: Arc::new(Semaphore::new(MAX_CONCURRENT_CONTROL_HANDLERS)),

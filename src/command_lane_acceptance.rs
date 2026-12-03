@@ -227,6 +227,7 @@ impl TestServer {
         let (snapshots, _) = broadcast::channel(SNAPSHOT_CHANNEL_DEPTH);
         let (shutdown, _) = broadcast::channel(1);
         let state = ConnectionState {
+            measurements: None,
             runtime: Arc::new(Mutex::new(MatchRuntime::new_with_replay_capture(
                 LaneSimulation::default(),
                 10_000,
@@ -278,7 +279,8 @@ impl TestServer {
                     Ok(snapshot) => snapshot,
                     Err(_) => return,
                 };
-                let publication = snapshot_publication(SnapshotScope::Shared, snapshot).unwrap();
+                let publication =
+                    snapshot_publication(SnapshotScope::Shared, snapshot, None).unwrap();
                 let _ = ticking.snapshots.send(publication);
             }
         });
