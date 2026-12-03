@@ -10,6 +10,9 @@ use crate::protocol::{
     encode_snapshot, encode_snapshot_fragments, encode_welcome, snapshot_frame_tick,
 };
 use crate::runtime::{CommandOutcome, MatchRuntime, RuntimeError};
+use crate::runtime_measurements::{
+    self, MeasuredRuntimeLock, RuntimeCounter, RuntimeMeasurements, RuntimeQueue, RuntimeTiming,
+};
 use crate::session::{ReconnectToken, SessionLease};
 use crate::simulation::{GameSimulation, SimulationSnapshot, SnapshotScope};
 use ring::rand::{SecureRandom, SystemRandom};
@@ -57,9 +60,10 @@ pub(crate) enum SnapshotPublication {
 pub(crate) fn snapshot_publication(
     scope: SnapshotScope,
     snapshot: SimulationSnapshot,
+    measurements: Option<&RuntimeMeasurements>,
 ) -> Result<SnapshotPublication, String> {
     match scope {
-        SnapshotScope::Shared => encode_simulation_snapshot(snapshot)
+        SnapshotScope::Shared => measured_encoding(measurements, snapshot)
             .map(|bytes| SnapshotPublication::Shared(bytes.into())),
         SnapshotScope::PlayerScoped => Ok(SnapshotPublication::PlayerScoped),
     }
@@ -72,7 +76,7 @@ pub(crate) fn committed_snapshot_publication<S: GameSimulation>(
     mut remaining_bytes: usize,
 ) -> Result<SnapshotPublication, String> {
     if runtime.snapshot_scope() == SnapshotScope::Shared {
-        let frame = encode_simulation_snapshot(snapshot)?;
+        let frame = measured_encoding(runtime.measurements(), snapshot)?;
         if frame.len() > remaining_bytes {
             return Err("committed publication exceeds configured byte limit".to_owned());
         }
@@ -83,7 +87,7 @@ pub(crate) fn committed_snapshot_publication<S: GameSimulation>(
         let projection = runtime
             .snapshot_for(player)
             .map_err(|error| error.to_string())?;
-        let frame = encode_simulation_snapshot(projection)?;
+        let frame = measured_encoding(runtime.measurements(), projection)?;
         remaining_bytes = remaining_bytes
             .checked_sub(frame.len())
             .ok_or("committed publication exceeds configured byte limit")?;
@@ -101,8 +105,18 @@ fn encode_simulation_snapshot(snapshot: SimulationSnapshot) -> Result<Vec<u8>, S
     .map_err(|error| error.to_string())
 }
 
+fn measured_encoding(
+    measurements: Option<&RuntimeMeasurements>,
+    snapshot: SimulationSnapshot,
+) -> Result<Vec<u8>, String> {
+    RuntimeMeasurements::time_cpu(measurements, RuntimeTiming::SnapshotEncoding, || {
+        encode_simulation_snapshot(snapshot)
+    })
+}
+
 pub(crate) struct ConnectionState<S> {
     pub(crate) runtime: Arc<Mutex<MatchRuntime<S>>>,
+    pub(crate) measurements: Option<RuntimeMeasurements>,
     pub(crate) control: Arc<dyn ControlService>,
     pub(crate) control_handlers: Arc<Semaphore>,
     pub(crate) snapshots: broadcast::Sender<SnapshotPublication>,
@@ -114,12 +128,19 @@ impl<S> Clone for ConnectionState<S> {
     fn clone(&self) -> Self {
         Self {
             runtime: Arc::clone(&self.runtime),
+            measurements: self.measurements.clone(),
             control: Arc::clone(&self.control),
             control_handlers: Arc::clone(&self.control_handlers),
             snapshots: self.snapshots.clone(),
             shutdown: self.shutdown.clone(),
             admission_gate: self.admission_gate.clone(),
         }
+    }
+}
+
+impl<S> ConnectionState<S> {
+    pub(crate) async fn lock_runtime(&self) -> MeasuredRuntimeLock<'_, MatchRuntime<S>> {
+        runtime_measurements::lock(&self.runtime, self.measurements.as_ref()).await
     }
 }
 
@@ -155,7 +176,7 @@ pub(crate) async fn handle_connection<S: GameSimulation>(
         return Ok(());
     }
     let lease = {
-        let mut runtime = state.runtime.lock().await;
+        let mut runtime = state.lock_runtime().await;
         match admission {
             AdmissionRequest::New => runtime.admit(replacement_token),
             AdmissionRequest::Reconnect(previous_token) => {
@@ -174,7 +195,7 @@ pub(crate) async fn handle_connection<S: GameSimulation>(
 
     if let Err(error) = send_welcome(&connection, lease, &state, &mut shutdown).await {
         let cleanup = {
-            let mut runtime = state.runtime.lock().await;
+            let mut runtime = state.lock_runtime().await;
             rollback_failed_welcome(&mut runtime, admission, lease)
         };
         if let Err(cleanup_error) = cleanup {
@@ -186,8 +207,7 @@ pub(crate) async fn handle_connection<S: GameSimulation>(
 
     let result = run_established_connection(&connection, lease, &state, &mut shutdown).await;
     state
-        .runtime
-        .lock()
+        .lock_runtime()
         .await
         .disconnect(lease.player_id, lease.connection_epoch);
     result
@@ -200,7 +220,7 @@ async fn send_welcome<S: GameSimulation>(
     shutdown: &mut broadcast::Receiver<()>,
 ) -> Result<(), String> {
     let (tick_hz, max_players, current_tick) = {
-        let runtime = state.runtime.lock().await;
+        let runtime = state.lock_runtime().await;
         (
             runtime.tick_hz(),
             u16::try_from(runtime.max_players())
@@ -318,7 +338,7 @@ async fn run_established_connection<S: GameSimulation>(
                     Ok(datagram) => match decode_command(datagram.as_ref()) {
                         Ok(command) => {
                             let outcome = {
-                                let mut runtime = state.runtime.lock().await;
+                                let mut runtime = state.lock_runtime().await;
                                 runtime.submit_command(lease.player_id, lease.connection_epoch, command.sequence, &command.payload)
                             };
                             match outcome {
@@ -365,6 +385,7 @@ async fn run_established_connection<S: GameSimulation>(
                 let runtime = Arc::clone(&state.runtime);
                 let control = Arc::clone(&state.control);
                 let control_handlers = Arc::clone(&state.control_handlers);
+                let measurements = state.measurements.clone();
                 let context = ControlContext {
                     player_id: lease.player_id,
                     connection_epoch: lease.connection_epoch,
@@ -395,6 +416,7 @@ async fn run_established_connection<S: GameSimulation>(
                             runtime,
                             control,
                             control_handlers,
+                            measurements,
                         )
                         .await,
                     )
@@ -414,6 +436,7 @@ async fn run_established_connection<S: GameSimulation>(
                             Arc::clone(&state.runtime),
                             lease,
                             COMMAND_LANE_FRAME_TIMEOUT,
+                            state.measurements.clone(),
                         ));
                     }
                     Some(Ok(ClientStream::Control(Ok(())))) | None => {}
@@ -436,9 +459,12 @@ async fn run_established_connection<S: GameSimulation>(
                 }
             }
             snapshot = snapshots.recv() => {
+                if let Some(measurements) = &state.measurements {
+                    measurements.record_depth(RuntimeQueue::SnapshotPublications, snapshots.len() as u64);
+                }
                 match snapshot {
                     Ok(publication) => {
-                        let runtime = state.runtime.lock().await;
+                        let runtime = state.lock_runtime().await;
                         if let SnapshotPublication::CommittedPlayers(frames) = &publication
                             && !frames.contains_key(&lease.player_id)
                         {
@@ -455,7 +481,13 @@ async fn run_established_connection<S: GameSimulation>(
                                 return Ok(());
                             }
                         };
-                        match snapshot_sender.send(connection, &snapshot) {
+                        let delivery = snapshot_sender.send(connection, &snapshot, state.measurements.as_ref());
+                        if let Some(measurements) = &state.measurements
+                            && matches!(delivery, Ok(SnapshotDelivery::Abandoned) | Err(_))
+                        {
+                            measurements.increment(RuntimeCounter::DroppedSnapshotEnqueues, 1);
+                        }
+                        match delivery {
                             Ok(_) => {}
                             Err(SnapshotSendError::DatagramsUnavailable) => {
                                 close(connection, CLOSE_DATAGRAM, "WebTransport datagrams are required");
@@ -471,7 +503,11 @@ async fn run_established_connection<S: GameSimulation>(
                             }
                         }
                     }
-                    Err(broadcast::error::RecvError::Lagged(_)) => {}
+                    Err(broadcast::error::RecvError::Lagged(count)) => {
+                        if let Some(measurements) = &state.measurements {
+                            measurements.increment(RuntimeCounter::LaggedPublications, count);
+                        }
+                    }
                     Err(broadcast::error::RecvError::Closed) => {
                         close(connection, CLOSE_SERVER, "snapshot source closed");
                         return Ok(());
@@ -545,6 +581,7 @@ async fn run_control_stream<S: GameSimulation>(
     runtime: Arc<Mutex<MatchRuntime<S>>>,
     control: Arc<dyn ControlService>,
     control_handlers: Arc<Semaphore>,
+    measurements: Option<RuntimeMeasurements>,
 ) -> Result<(), String> {
     let exchange = async {
         let mut header = [0_u8; CONTROL_HEADER_BYTES];
@@ -584,8 +621,15 @@ async fn run_control_stream<S: GameSimulation>(
             }
         }
 
-        let handled =
-            dispatch_control(runtime, context, control, control_handlers, request.payload).await?;
+        let handled = dispatch_control(
+            runtime,
+            context,
+            control,
+            control_handlers,
+            request.payload,
+            measurements.as_ref(),
+        )
+        .await?;
         let response = match handled {
             Ok(payload) => match encode_control_response(true, &payload) {
                 Ok(response) => response,
@@ -641,13 +685,23 @@ pub(crate) async fn run_command_lane<S, R, W>(
     runtime: Arc<Mutex<MatchRuntime<S>>>,
     lease: SessionLease,
     frame_timeout: Duration,
+    measurements: Option<RuntimeMeasurements>,
 ) -> Result<(), LaneFailure>
 where
     S: GameSimulation,
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
 {
-    run_command_lane_with_authorization(recv, send, runtime, lease, frame_timeout, || true).await
+    run_command_lane_with_authorization(
+        recv,
+        send,
+        runtime,
+        lease,
+        frame_timeout,
+        measurements,
+        || true,
+    )
+    .await
 }
 
 pub(crate) async fn run_command_lane_with_authorization<S, R, W, A>(
@@ -656,6 +710,7 @@ pub(crate) async fn run_command_lane_with_authorization<S, R, W, A>(
     runtime: Arc<Mutex<MatchRuntime<S>>>,
     lease: SessionLease,
     frame_timeout: Duration,
+    measurements: Option<RuntimeMeasurements>,
     authorize: A,
 ) -> Result<(), LaneFailure>
 where
@@ -705,7 +760,7 @@ where
         let command = decode_command(&frame)
             .map_err(|error| LaneFailure::protocol(format!("reliable command frame: {error}")))?;
 
-        let mut guard = runtime.lock().await;
+        let mut guard = runtime_measurements::lock(&runtime, measurements.as_ref()).await;
         if !authorize() {
             return Err(LaneFailure::protocol("game admission revoked"));
         }
@@ -775,7 +830,8 @@ pub(crate) fn snapshot_for_connection<'a, S: GameSimulation>(
             .get(&lease.player_id)
             .map(|bytes| Cow::Borrowed(bytes.as_ref()))
             .ok_or_else(|| "player was admitted after the committed publication".to_owned()),
-        SnapshotPublication::PlayerScoped => encode_simulation_snapshot(
+        SnapshotPublication::PlayerScoped => measured_encoding(
+            runtime.measurements(),
             runtime
                 .snapshot_for(lease.player_id)
                 .map_err(|error| error.to_string())?,
@@ -847,12 +903,13 @@ impl SnapshotSender {
         &mut self,
         path: &impl DatagramPath,
         frame: &[u8],
+        measurements: Option<&RuntimeMeasurements>,
     ) -> Result<SnapshotDelivery, SnapshotSendError> {
         let tick = snapshot_frame_tick(frame).map_err(SnapshotSendError::Unsendable)?;
         if self.newest_sent_tick.is_some_and(|newest| tick <= newest) {
             return Ok(SnapshotDelivery::NotNewer);
         }
-        let delivery = send_snapshot(path, frame)?;
+        let delivery = send_snapshot(path, frame, measurements)?;
         self.newest_sent_tick = Some(tick);
         Ok(delivery)
     }
@@ -864,25 +921,39 @@ impl SnapshotSender {
 fn send_snapshot(
     path: &impl DatagramPath,
     frame: &[u8],
+    measurements: Option<&RuntimeMeasurements>,
 ) -> Result<SnapshotDelivery, SnapshotSendError> {
     let max_datagram_size = path
         .max_datagram_size()
         .ok_or(SnapshotSendError::DatagramsUnavailable)?;
     if frame.len() <= max_datagram_size {
-        return Ok(match path.send_datagram(frame) {
-            Ok(()) => SnapshotDelivery::Whole,
-            Err(_) => SnapshotDelivery::Abandoned,
-        });
+        return Ok(RuntimeMeasurements::time(
+            measurements,
+            RuntimeTiming::TransportEnqueue,
+            || match path.send_datagram(frame) {
+                Ok(()) => SnapshotDelivery::Whole,
+                Err(_) => SnapshotDelivery::Abandoned,
+            },
+        ));
     }
-    let fragments = encode_snapshot_fragments(frame, max_datagram_size)
+    let fragments =
+        RuntimeMeasurements::time_cpu(measurements, RuntimeTiming::SnapshotEncoding, || {
+            encode_snapshot_fragments(frame, max_datagram_size)
+        })
         .map_err(SnapshotSendError::Unsendable)?;
-    for fragment in &fragments {
-        if path.send_datagram(fragment).is_err() {
-            // A snapshot missing any fragment cannot complete.
-            return Ok(SnapshotDelivery::Abandoned);
-        }
-    }
-    Ok(SnapshotDelivery::Fragmented)
+    Ok(RuntimeMeasurements::time(
+        measurements,
+        RuntimeTiming::TransportEnqueue,
+        || {
+            for fragment in &fragments {
+                if path.send_datagram(fragment).is_err() {
+                    // A snapshot missing any fragment cannot complete.
+                    return SnapshotDelivery::Abandoned;
+                }
+            }
+            SnapshotDelivery::Fragmented
+        },
+    ))
 }
 
 pub(crate) async fn dispatch_control<S: GameSimulation>(
@@ -891,11 +962,14 @@ pub(crate) async fn dispatch_control<S: GameSimulation>(
     control: Arc<dyn ControlService>,
     control_handlers: Arc<Semaphore>,
     payload: Vec<u8>,
+    measurements: Option<&RuntimeMeasurements>,
 ) -> Result<Result<Vec<u8>, ControlServiceError>, String> {
+    let waiting = measurements.map(|one| one.span(RuntimeTiming::ControlQueueWait));
     let handler_permit = control_handlers
         .acquire_owned()
         .await
         .map_err(|_| "reliable-control handler capacity closed".to_owned())?;
+    drop(waiting);
     // Dropping the exchange aborts work still queued in the blocking pool.
     // Already-running handlers retain their permits until they actually exit.
     let mut handler = JoinSet::new();
@@ -939,7 +1013,7 @@ mod tests {
         let snapshot = SimulationSnapshot::new(7, b"canonical-private-state".to_vec());
 
         assert_eq!(
-            snapshot_publication(SnapshotScope::PlayerScoped, snapshot).unwrap(),
+            snapshot_publication(SnapshotScope::PlayerScoped, snapshot, None).unwrap(),
             SnapshotPublication::PlayerScoped
         );
     }
@@ -949,7 +1023,7 @@ mod tests {
         let snapshot = SimulationSnapshot::new(7, b"shared-state".to_vec());
 
         assert!(matches!(
-            snapshot_publication(SnapshotScope::Shared, snapshot).unwrap(),
+            snapshot_publication(SnapshotScope::Shared, snapshot, None).unwrap(),
             SnapshotPublication::Shared(_)
         ));
     }
@@ -1026,6 +1100,7 @@ mod tests {
             control.clone(),
             Arc::clone(&capacity),
             b"old request".to_vec(),
+            None,
         );
         tokio::pin!(pending);
         std::future::poll_fn(|cx| {
@@ -1060,6 +1135,7 @@ mod tests {
             control.clone(),
             capacity,
             b"current request".to_vec(),
+            None,
         )
         .await
         .unwrap()
@@ -1075,7 +1151,7 @@ mod tests {
             .admit(ReconnectToken([1; RECONNECT_TOKEN_BYTES]))
             .unwrap();
         let snapshot = runtime.advance_tick().unwrap();
-        let publication = snapshot_publication(runtime.snapshot_scope(), snapshot).unwrap();
+        let publication = snapshot_publication(runtime.snapshot_scope(), snapshot, None).unwrap();
         let expected = snapshot_for_connection(&runtime, lease, &publication).unwrap();
         assert!(runtime.disconnect(lease.player_id, lease.connection_epoch));
         assert!(snapshot_for_connection(&runtime, lease, &publication).is_err());
@@ -1117,6 +1193,7 @@ mod tests {
                     control.clone(),
                     Arc::clone(&capacity),
                     vec![],
+                    None,
                 );
                 tokio::pin!(pending);
                 std::future::poll_fn(|cx| {
@@ -1165,6 +1242,7 @@ mod tests {
             Arc::clone(runtime),
             lease,
             frame_timeout,
+            None,
         ));
         (client_send, client_recv, lane)
     }
@@ -1397,7 +1475,7 @@ mod tests {
             .admit(ReconnectToken([2; RECONNECT_TOKEN_BYTES]))
             .unwrap();
         let canonical = runtime.advance_tick().unwrap();
-        let publication = snapshot_publication(runtime.snapshot_scope(), canonical).unwrap();
+        let publication = snapshot_publication(runtime.snapshot_scope(), canonical, None).unwrap();
         assert_eq!(publication, SnapshotPublication::PlayerScoped);
         for lease in [first, second] {
             let frame = snapshot_for_connection(&runtime, lease, &publication).unwrap();
@@ -1469,6 +1547,7 @@ mod tests {
                 }),
                 Arc::clone(&capacity),
                 vec![],
+                None,
             );
             tokio::pin!(pending);
             std::future::poll_fn(|cx| {
@@ -1606,6 +1685,7 @@ mod tests {
             let (snapshots, _) = broadcast::channel(1);
             let (shutdown, _) = broadcast::channel(1);
             let state = ConnectionState {
+                measurements: None,
                 runtime: Arc::new(Mutex::new(MatchRuntime::new_with_replay_capture(
                     RejectingSimulation(DemoSimulation::new()),
                     10,
@@ -1770,6 +1850,7 @@ mod tests {
         let (snapshots, _) = broadcast::channel(SNAPSHOT_CHANNEL_DEPTH);
         let (shutdown, _) = broadcast::channel(1);
         let state = ConnectionState {
+            measurements: None,
             runtime: Arc::new(Mutex::new(MatchRuntime::new(
                 LargeProjectionSimulation { tick: 0 },
                 10,
@@ -1795,7 +1876,7 @@ mod tests {
                 ticker.tick().await;
                 let snapshot = state.runtime.lock().await.advance_tick().unwrap();
                 let publication =
-                    snapshot_publication(SnapshotScope::PlayerScoped, snapshot).unwrap();
+                    snapshot_publication(SnapshotScope::PlayerScoped, snapshot, None).unwrap();
                 let _ = state.snapshots.send(publication);
             }
         });
@@ -1906,7 +1987,10 @@ mod tests {
         let frame = encoded_frame(3, 1_000);
         let path = RecordingPath::new(frame.len());
 
-        assert_eq!(send_snapshot(&path, &frame), Ok(SnapshotDelivery::Whole));
+        assert_eq!(
+            send_snapshot(&path, &frame, None),
+            Ok(SnapshotDelivery::Whole)
+        );
 
         // Version-3 clients without fragment support decode this datagram as before.
         let sent = path.take_sent();
@@ -1928,7 +2012,7 @@ mod tests {
         let path = RecordingPath::new(budget);
 
         assert_eq!(
-            send_snapshot(&path, &frame),
+            send_snapshot(&path, &frame, None),
             Ok(SnapshotDelivery::Fragmented)
         );
 
@@ -1959,7 +2043,7 @@ mod tests {
         let path = RecordingPath::new(1_400);
         let first = encoded_frame(1, 6_000);
         assert_eq!(
-            send_snapshot(&path, &first),
+            send_snapshot(&path, &first, None),
             Ok(SnapshotDelivery::Fragmented)
         );
         let sent = path.take_sent();
@@ -1970,7 +2054,7 @@ mod tests {
         path.set_budget(Some(1_150));
         let second = encoded_frame(2, 6_000);
         assert_eq!(
-            send_snapshot(&path, &second),
+            send_snapshot(&path, &second, None),
             Ok(SnapshotDelivery::Fragmented)
         );
         let sent = path.take_sent();
@@ -1987,7 +2071,7 @@ mod tests {
         path.enforced.set(Some(1_150));
 
         assert_eq!(
-            send_snapshot(&path, &encoded_frame(1, 6_000)),
+            send_snapshot(&path, &encoded_frame(1, 6_000), None),
             Ok(SnapshotDelivery::Abandoned)
         );
         assert!(path.take_sent().is_empty());
@@ -1996,7 +2080,7 @@ mod tests {
         path.reported.set(Some(1_150));
         let next = encoded_frame(2, 6_000);
         assert_eq!(
-            send_snapshot(&path, &next),
+            send_snapshot(&path, &next, None),
             Ok(SnapshotDelivery::Fragmented)
         );
         assert_eq!(
@@ -2010,14 +2094,18 @@ mod tests {
         let path = RecordingPath::new(1_200);
         path.set_budget(None);
         assert_eq!(
-            send_snapshot(&path, &encoded_frame(1, 10)),
+            send_snapshot(&path, &encoded_frame(1, 10), None),
             Err(SnapshotSendError::DatagramsUnavailable)
         );
 
         let budget = crate::MIN_FRAGMENTED_DATAGRAM_BYTES - 1;
         path.set_budget(Some(budget));
         assert!(matches!(
-            send_snapshot(&path, &encoded_frame(2, crate::MAX_SNAPSHOT_PAYLOAD_BYTES)),
+            send_snapshot(
+                &path,
+                &encoded_frame(2, crate::MAX_SNAPSHOT_PAYLOAD_BYTES),
+                None
+            ),
             Err(SnapshotSendError::Unsendable(
                 ProtocolError::TooManyFragments { .. }
             ))
@@ -2103,7 +2191,10 @@ mod tests {
         let first = snapshot_for_connection(&runtime, lease, &publication)
             .unwrap()
             .into_owned();
-        assert_eq!(sender.send(&path, &first), Ok(SnapshotDelivery::Fragmented));
+        assert_eq!(
+            sender.send(&path, &first, None),
+            Ok(SnapshotDelivery::Fragmented)
+        );
         // A command applied before the queued publication changes the projection
         // without advancing the tick.
         runtime
@@ -2117,7 +2208,10 @@ mod tests {
             crate::decode_snapshot(&changed).unwrap().tick,
             crate::decode_snapshot(&first).unwrap().tick
         );
-        assert_eq!(sender.send(&path, &changed), Ok(SnapshotDelivery::NotNewer));
+        assert_eq!(
+            sender.send(&path, &changed, None),
+            Ok(SnapshotDelivery::NotNewer)
+        );
 
         // Every fragment of tick 1 comes from one frame, so losing one fragment
         // loses only that snapshot instead of corrupting a mixed reassembly.
@@ -2130,13 +2224,19 @@ mod tests {
         let next = snapshot_for_connection(&runtime, lease, &publication)
             .unwrap()
             .into_owned();
-        assert_eq!(sender.send(&path, &next), Ok(SnapshotDelivery::Fragmented));
+        assert_eq!(
+            sender.send(&path, &next, None),
+            Ok(SnapshotDelivery::Fragmented)
+        );
         assert_eq!(
             reassemble(&path.take_sent()),
             [crate::decode_snapshot(&next).unwrap()]
         );
         // An older frame is never sent after a newer one.
-        assert_eq!(sender.send(&path, &first), Ok(SnapshotDelivery::NotNewer));
+        assert_eq!(
+            sender.send(&path, &first, None),
+            Ok(SnapshotDelivery::NotNewer)
+        );
         assert!(path.take_sent().is_empty());
     }
 
@@ -2146,6 +2246,7 @@ mod tests {
         let publication = snapshot_publication(
             SnapshotScope::Shared,
             SimulationSnapshot::new(7, payload.clone()),
+            None,
         )
         .unwrap();
         let (sender, _) = broadcast::channel(1);

@@ -1,6 +1,9 @@
 use super::peer::{self, Channels, NEGOTIATE_TIMEOUT, Peer};
 use super::{Lobby, Result, WebRtcError};
 use crate::connection::{self, AdmissionRequest, ConnectionState, SnapshotPublication};
+use crate::runtime_measurements::{
+    RuntimeCounter, RuntimeMeasurements, RuntimeQueue, RuntimeTiming,
+};
 use crate::{
     ControlContext, ControlService, ControlServiceError, GameSimulation, LiveMatchHost, MatchId,
     MatchRuntime, ReconnectToken, SessionLease, Welcome,
@@ -99,6 +102,7 @@ impl<S: GameSimulation> WebRtcHost<S> {
         let (shutdown, _) = broadcast::channel(1);
         let state = ConnectionState {
             runtime,
+            measurements: None,
             control,
             control_handlers: Arc::new(Semaphore::new(connection::MAX_CONCURRENT_CONTROL_HANDLERS)),
             snapshots,
@@ -189,7 +193,11 @@ impl<S: GameSimulation> WebRtcHost<S> {
         F: Future<Output = bool> + Send + 'static,
         A: Fn(&str) -> bool + Send + Sync + 'static,
     {
-        let tick_hz = self.state.runtime.lock().await.tick_hz();
+        let tick_hz = {
+            let runtime = self.state.runtime.lock().await;
+            self.state.measurements = runtime.measurements().cloned();
+            runtime.tick_hz()
+        };
         if tick_hz == 0 {
             return Err(WebRtcError("invalid tick frequency"));
         }
@@ -347,6 +355,7 @@ fn managed_state<S: GameSimulation>(
     Ok((
         ConnectionState {
             runtime: Arc::clone(&hosted.runtime),
+            measurements: hosted.measurements.clone(),
             snapshots: hosted.snapshots.clone(),
             shutdown,
             control: Arc::new(crate::RejectControlService),
@@ -404,7 +413,7 @@ async fn serve_peer<S: GameSimulation>(
         if gate.as_ref().is_some_and(|gate| **gate) || !authorize() {
             return Err(WebRtcError("game admission revoked"));
         }
-        let mut runtime = state.runtime.lock().await;
+        let mut runtime = state.lock_runtime().await;
         if !authorize() {
             return Err(WebRtcError("game admission revoked"));
         }
@@ -427,7 +436,7 @@ async fn serve_peer<S: GameSimulation>(
     };
     let result = match peer::send(&channels.session, &welcome).await {
         Err(error) => {
-            connection::rollback_failed_welcome(&mut *state.runtime.lock().await, admission, lease)
+            connection::rollback_failed_welcome(&mut *state.lock_runtime().await, admission, lease)
                 .map_err(|_| WebRtcError("welcome rollback failed"))?;
             Err(error)
         }
@@ -445,8 +454,7 @@ async fn serve_peer<S: GameSimulation>(
         }
     };
     state
-        .runtime
-        .lock()
+        .lock_runtime()
         .await
         .disconnect(lease.player_id, lease.connection_epoch);
     peer.pc.close().await?;
@@ -476,6 +484,7 @@ async fn established<S: GameSimulation>(
         Arc::clone(&state.runtime),
         lease,
         Duration::from_secs(10),
+        state.measurements.clone(),
         move || lane_authorize(),
     ));
     let (mut lane_recv, mut lane_send) = tokio::io::split(lane_local);
@@ -493,7 +502,7 @@ async fn established<S: GameSimulation>(
         tokio::select! {
             frame = peer::receive(&channels.realtime,peer::DATAGRAM_BUDGET) => {
                 let command = crate::decode_command(&frame?).map_err(|_| WebRtcError("invalid command"))?;
-                let mut runtime = state.runtime.lock().await;
+                let mut runtime = state.lock_runtime().await;
                 if !authorize() {return Err(WebRtcError("game admission revoked"));}
                 let outcome = runtime.submit_command(lease.player_id,lease.connection_epoch,command.sequence,&command.payload);
                 drop(runtime);
@@ -531,8 +540,9 @@ async fn established<S: GameSimulation>(
                 let runtime = Arc::clone(&state.runtime);
                 let control = Arc::clone(&state.control);
                 let handlers = Arc::clone(&state.control_handlers);
+                let measurements = state.measurements.clone();
                 controls.spawn(async move {
-                    timeout(Duration::from_secs(5),connection::dispatch_control(runtime,ControlContext{player_id:lease.player_id,connection_epoch:lease.connection_epoch},control,handlers,request.payload)).await
+                    timeout(Duration::from_secs(5),connection::dispatch_control(runtime,ControlContext{player_id:lease.player_id,connection_epoch:lease.connection_epoch},control,handlers,request.payload,measurements.as_ref())).await
                 });
             },
             result = controls.join_next(), if !controls.is_empty() => {
@@ -542,8 +552,20 @@ async fn established<S: GameSimulation>(
                 peer::send(&channels.session,&frame).await?;
             },
             publication = snapshots.recv()=> {
-                let publication = match publication {Ok(publication)=>publication,Err(broadcast::error::RecvError::Lagged(_))=>continue,Err(_)=>return Err(WebRtcError("snapshot source stopped"))};
-                let runtime = state.runtime.lock().await;
+                if let Some(measurements) = &state.measurements {
+                    measurements.record_depth(RuntimeQueue::SnapshotPublications, snapshots.len() as u64);
+                }
+                let publication = match publication {
+                    Ok(publication) => publication,
+                    Err(broadcast::error::RecvError::Lagged(count)) => {
+                        if let Some(measurements) = &state.measurements {
+                            measurements.increment(RuntimeCounter::LaggedPublications, count);
+                        }
+                        continue;
+                    },
+                    Err(_) => return Err(WebRtcError("snapshot source stopped")),
+                };
+                let runtime = state.lock_runtime().await;
                 if !authorize() {return Err(WebRtcError("game admission revoked"));}
                 if let SnapshotPublication::CommittedPlayers(frames) = &publication && !frames.contains_key(&lease.player_id) {
                     runtime.validate_connection(lease.player_id,lease.connection_epoch).map_err(|_| WebRtcError("snapshot fencing refused"))?;
@@ -552,11 +574,21 @@ async fn established<S: GameSimulation>(
                 let frame = connection::snapshot_for_connection(&runtime,lease,&publication).map_err(|_| WebRtcError("snapshot fencing refused"))?;
                 let tick = crate::protocol::snapshot_frame_tick(&frame).map_err(|_| WebRtcError("invalid snapshot"))?;
                 if newest_tick.is_some_and(|newest|tick<=newest) {continue;}
-                let fragments = if frame.len() <= peer::DATAGRAM_BUDGET {vec![frame.into_owned()]}
-                    else {crate::encode_snapshot_fragments(&frame,peer::DATAGRAM_BUDGET).map_err(|_| WebRtcError("snapshot exceeds fragment bound"))?};
+                let fragments = RuntimeMeasurements::time_cpu(state.measurements.as_ref(), RuntimeTiming::SnapshotEncoding, || {
+                    if frame.len() <= peer::DATAGRAM_BUDGET { Ok(vec![frame.into_owned()]) }
+                    else { crate::encode_snapshot_fragments(&frame,peer::DATAGRAM_BUDGET).map_err(|_| WebRtcError("snapshot exceeds fragment bound")) }
+                })?;
                 // The nonblocking SCTP enqueue and epoch validation share the lock,
                 // so a replacement cannot race a stale projection into publication.
-                for frame in fragments {if channels.realtime.try_send(bytes::BytesMut::from(frame.as_slice())).await.is_err() {break;}}
+                let _enqueue = state.measurements.as_ref().map(|one| one.span(RuntimeTiming::TransportEnqueue));
+                for frame in fragments {
+                    if channels.realtime.try_send(bytes::BytesMut::from(frame.as_slice())).await.is_err() {
+                        if let Some(measurements) = &state.measurements {
+                            measurements.increment(RuntimeCounter::DroppedSnapshotEnqueues, 1);
+                        }
+                        break;
+                    }
+                }
                 newest_tick = Some(tick);
             },
             _ = authorization_poll.tick()=>{},
@@ -566,7 +598,7 @@ async fn established<S: GameSimulation>(
             _ = lane_tasks.join_next()=>return Err(WebRtcError("command lane stopped")),
             result = content_tasks.join_next(), if !content_tasks.is_empty() => {
                 let response = result.ok_or(WebRtcError("content task missing"))?.map_err(|_|WebRtcError("content task failed"))??;
-                let runtime = state.runtime.lock().await;
+                let runtime = state.lock_runtime().await;
                 if !authorize() || runtime.is_draining() {return Err(WebRtcError("content access revoked"));}
                 runtime.validate_connection(lease.player_id,lease.connection_epoch).map_err(|_|WebRtcError("content fencing refused"))?;
                 // Only nonblocking provider enqueue shares this lock, never content I/O.
@@ -720,6 +752,7 @@ mod tests {
                 let (shutdown, _) = broadcast::channel(1);
                 let state = ConnectionState {
                     runtime: Arc::clone(&runtime),
+                    measurements: None,
                     control: Arc::new(crate::RejectControlService),
                     control_handlers: Arc::new(Semaphore::new(
                         connection::MAX_CONCURRENT_CONTROL_HANDLERS,

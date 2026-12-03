@@ -105,6 +105,7 @@ impl<S: GameSimulation> HostedServerState<S> {
         let hosted = self.host.get(id)?;
         Some(ConnectionState {
             runtime: Arc::clone(&hosted.runtime),
+            measurements: hosted.measurements.clone(),
             control: Arc::new(HostedControl {
                 match_id: id.clone(),
                 service: Arc::clone(&self.control),

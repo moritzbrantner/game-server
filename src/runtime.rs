@@ -2,6 +2,7 @@ use crate::PlayerId;
 use crate::protocol::{CommandLane, MAX_COMMAND_PAYLOAD_BYTES};
 use crate::recovery::{RecoveryError, RecoveryImage};
 use crate::replay::{LaneSequences, ReplayLog, ReplayRecord};
+use crate::runtime_measurements::{RuntimeMeasurements, RuntimeTiming};
 use crate::session::{ReconnectToken, SessionError, SessionLease, SessionRegistry};
 use crate::simulation::{GameSimulation, SimulationError, SimulationSnapshot, SnapshotScope};
 use std::collections::BTreeMap;
@@ -92,6 +93,7 @@ pub struct MatchRuntime<S> {
     sessions: SessionRegistry,
     last_sequences: BTreeMap<PlayerId, LaneSequences>,
     replay: Option<ReplayLog>,
+    measurements: Option<RuntimeMeasurements>,
     reconnect_grace_ticks: u64,
     draining: bool,
     frozen: bool,
@@ -127,6 +129,7 @@ impl<S: GameSimulation> MatchRuntime<S> {
             sessions,
             last_sequences,
             replay: Some(image.replay),
+            measurements: None,
             reconnect_grace_ticks: image.reconnect_grace_ticks,
             draining: false,
             frozen: false,
@@ -141,11 +144,23 @@ impl<S: GameSimulation> MatchRuntime<S> {
             sessions: SessionRegistry::new(max_players, reconnect_grace_ticks),
             last_sequences: BTreeMap::new(),
             replay: capture_replay.then(ReplayLog::default),
+            measurements: None,
             reconnect_grace_ticks,
             draining: false,
             frozen: false,
             persistence_unresolved: false,
         }
+    }
+
+    /// Collects elapsed measurements for this runtime in a caller-owned scope.
+    #[must_use]
+    pub fn with_measurements(mut self, measurements: RuntimeMeasurements) -> Self {
+        self.measurements = Some(measurements);
+        self
+    }
+
+    pub(crate) fn measurements(&self) -> Option<&RuntimeMeasurements> {
+        self.measurements.as_ref()
     }
 
     /// Read-only view of the hosted simulation for trusted, game-specific
@@ -352,6 +367,13 @@ impl<S: GameSimulation> MatchRuntime<S> {
     }
 
     pub fn admit(&mut self, token: ReconnectToken) -> Result<SessionLease, RuntimeError> {
+        let measurements = self.measurements.clone();
+        RuntimeMeasurements::time_cpu(measurements.as_ref(), RuntimeTiming::Admission, || {
+            self.admit_inner(token)
+        })
+    }
+
+    fn admit_inner(&mut self, token: ReconnectToken) -> Result<SessionLease, RuntimeError> {
         if self.frozen {
             return Err(RuntimeError::Frozen);
         }
@@ -373,6 +395,17 @@ impl<S: GameSimulation> MatchRuntime<S> {
     }
 
     pub fn reconnect(
+        &mut self,
+        previous_token: ReconnectToken,
+        replacement_token: ReconnectToken,
+    ) -> Result<SessionLease, RuntimeError> {
+        let measurements = self.measurements.clone();
+        RuntimeMeasurements::time_cpu(measurements.as_ref(), RuntimeTiming::Reconnect, || {
+            self.reconnect_inner(previous_token, replacement_token)
+        })
+    }
+
+    fn reconnect_inner(
         &mut self,
         previous_token: ReconnectToken,
         replacement_token: ReconnectToken,
@@ -529,8 +562,10 @@ impl<S: GameSimulation> MatchRuntime<S> {
                 actual: payload.len(),
             });
         }
-        self.simulation
-            .apply_lane_command(player_id, lane, sequence, payload)?;
+        RuntimeMeasurements::time_cpu(self.measurements.as_ref(), RuntimeTiming::Command, || {
+            self.simulation
+                .apply_lane_command(player_id, lane, sequence, payload)
+        })?;
         if let Some(sequences) = self.last_sequences.get_mut(&player_id) {
             sequences.set(lane, sequence);
         }
@@ -571,8 +606,12 @@ impl<S: GameSimulation> MatchRuntime<S> {
                 player_id,
             });
         }
-        self.simulation.advance_tick()?;
-        let snapshot = self.simulation.snapshot()?;
+        RuntimeMeasurements::time_cpu(
+            self.measurements.as_ref(),
+            RuntimeTiming::SimulationTick,
+            || self.simulation.advance_tick(),
+        )?;
+        let snapshot = self.snapshot()?;
         if let Some(replay) = &mut self.replay {
             if snapshot.payload.len() > crate::replay::FULL_CHECKPOINT_PAYLOAD_THRESHOLD {
                 replay.append(ReplayRecord::DigestCheckpoint {
@@ -589,14 +628,24 @@ impl<S: GameSimulation> MatchRuntime<S> {
     }
 
     pub fn snapshot(&self) -> Result<SimulationSnapshot, RuntimeError> {
-        Ok(self.simulation.snapshot()?)
+        Ok(RuntimeMeasurements::time_cpu(
+            self.measurements.as_ref(),
+            RuntimeTiming::CanonicalSnapshot,
+            || self.simulation.snapshot(),
+        )?)
     }
 
     pub fn snapshot_for(&self, player_id: PlayerId) -> Result<SimulationSnapshot, RuntimeError> {
-        Ok(self.simulation.snapshot_for_with_context(
-            player_id,
-            crate::PlayerSnapshotContext {
-                sessions: &self.sessions,
+        Ok(RuntimeMeasurements::time_cpu(
+            self.measurements.as_ref(),
+            RuntimeTiming::PlayerProjection,
+            || {
+                self.simulation.snapshot_for_with_context(
+                    player_id,
+                    crate::PlayerSnapshotContext {
+                        sessions: &self.sessions,
+                    },
+                )
             },
         )?)
     }
@@ -613,6 +662,30 @@ mod tests {
     use super::*;
     use crate::replay::{ReplayRecord, verify_replay};
     use crate::simulation::SimulationSnapshot;
+
+    #[test]
+    fn runtime_measurements_do_not_change_ticked_snapshots() {
+        let mut plain = MatchRuntime::new(FakeSimulation::default(), 0);
+        let measurements = RuntimeMeasurements::default();
+        let mut observed = plain.clone().with_measurements(measurements.clone());
+        assert_eq!(
+            plain.advance_tick().unwrap(),
+            observed.advance_tick().unwrap()
+        );
+        let windows = measurements.snapshot();
+        for timing in [
+            RuntimeTiming::SimulationTick,
+            RuntimeTiming::CanonicalSnapshot,
+        ] {
+            assert_eq!(
+                windows
+                    .iter()
+                    .map(|window| window.timing(timing).count)
+                    .sum::<u64>(),
+                1
+            );
+        }
+    }
 
     #[derive(Clone, Debug, Default)]
     struct FakeSimulation {

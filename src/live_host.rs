@@ -6,6 +6,7 @@ pub use suspension::ColdMatchResolver;
 
 use crate::connection::{SNAPSHOT_CHANNEL_DEPTH, SnapshotPublication, snapshot_publication};
 use crate::runtime::RuntimeError;
+use crate::runtime_measurements::{self, RuntimeMeasurements, RuntimeTiming};
 use crate::{
     GameSimulation, MatchHost, MatchId, MatchRuntime, MatchStatus, PersistenceError, RecoveryImage,
     RuntimeRecoveryError, SnapshotPersistence,
@@ -81,6 +82,7 @@ impl<S> std::error::Error for LivePlacementFailure<S> {}
 
 pub(crate) struct HostedMatch<S> {
     pub(crate) runtime: Arc<Mutex<MatchRuntime<S>>>,
+    pub(crate) measurements: Option<RuntimeMeasurements>,
     pub(crate) snapshots: broadcast::Sender<SnapshotPublication>,
     pub(crate) shutdown: broadcast::Sender<()>,
     retired: AtomicBool,
@@ -196,6 +198,10 @@ impl<S: GameSimulation> LiveMatchHost<S> {
     }
     pub fn max_matches(&self) -> usize {
         self.inner.max_matches
+    }
+    /// Returns the caller-supplied measurement scope for an active match, if enabled.
+    pub fn match_measurements(&self, id: &MatchId) -> Option<RuntimeMeasurements> {
+        self.get(id)?.measurements.clone()
     }
     pub(crate) fn admission_gate(&self) -> Arc<RwLock<bool>> {
         Arc::clone(&self.inner.gate)
@@ -450,6 +456,7 @@ fn hosted<S: GameSimulation>(runtime: MatchRuntime<S>) -> HostedMatch<S> {
     let (snapshots, _) = broadcast::channel(SNAPSHOT_CHANNEL_DEPTH);
     let (shutdown, _) = broadcast::channel(1);
     HostedMatch {
+        measurements: runtime.measurements().cloned(),
         runtime: Arc::new(Mutex::new(runtime)),
         snapshots,
         shutdown,
@@ -475,19 +482,23 @@ fn start_tick<S: GameSimulation>(
     } else {
         let runtime = Arc::clone(&hosted.runtime);
         let snapshots = hosted.snapshots.clone();
+        let measurements = hosted.measurements.clone();
         tokio::spawn(async move {
-            let mut ticker =
-                tokio::time::interval(Duration::from_micros(1_000_000 / u64::from(tick_hz)));
+            let interval = Duration::from_micros(1_000_000 / u64::from(tick_hz));
+            let mut ticker = tokio::time::interval(interval);
             ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
             loop {
                 tokio::select! {
                     _ = stop.recv() => return,
-                    _ = ticker.tick() => {
-                        let mut runtime = runtime.lock().await;
+                    deadline = ticker.tick() => {
+                        if let Some(measurements) = &measurements {
+                            measurements.scheduled(deadline, interval);
+                        }
+                        let mut runtime = runtime_measurements::lock(&runtime, measurements.as_ref()).await;
                         let scope = runtime.snapshot_scope();
                         match runtime.advance_tick() {
-                            Ok(snapshot) => match snapshot_publication(scope, snapshot) {
-                                Ok(publication) => { let _ = snapshots.send(publication); },
+                            Ok(snapshot) => match snapshot_publication(scope, snapshot, measurements.as_ref()) {
+                                Ok(publication) => RuntimeMeasurements::time(measurements.as_ref(), RuntimeTiming::SnapshotPublication, || { let _ = snapshots.send(publication); }),
                                 Err(error) => eprintln!("snapshot encoding failed for match {id}: {error}"),
                             },
                             Err(RuntimeError::Frozen) => {},

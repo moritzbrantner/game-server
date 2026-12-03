@@ -45,6 +45,8 @@ mod replay_baseline;
 #[cfg(feature = "transport")]
 pub mod runtime;
 #[cfg(feature = "transport")]
+pub mod runtime_measurements;
+#[cfg(feature = "transport")]
 pub mod transport;
 
 pub use browser::{
@@ -151,8 +153,8 @@ pub use replay_baseline::{ReplayBaseline, ReplayPlayerWatermarks};
 pub use runtime::{CommandOutcome, MatchRuntime, RuntimeError, RuntimeRecoveryError};
 #[cfg(feature = "transport")]
 pub use transport::{
-    TransportError, WebTransportConfig, serve, serve_with_control, serve_with_control_and_shutdown,
-    serve_with_shutdown,
+    TransportError, WebTransportConfig, serve, serve_measured_with_control_and_shutdown,
+    serve_with_control, serve_with_control_and_shutdown, serve_with_shutdown,
 };
 
 #[cfg(all(test, feature = "transport"))]
