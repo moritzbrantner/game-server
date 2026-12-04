@@ -1,6 +1,6 @@
 # Pipelined durable commits
 
-Status: accepted; supersedes the serial backpressure of [ADR 0012](0012-durable-hosted-publication.md). Its publication, fencing and recovery contract is unchanged.
+Status: accepted; supersedes the serial backpressure of [ADR 0012](0012-durable-hosted-publication.md). Its publication, fencing and recovery contract is unchanged. [ADR 0018](0018-immediate-durable-publication.md) adds an opt-in that publishes before commit.
 
 ## Problem
 

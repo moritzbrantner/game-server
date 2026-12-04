@@ -53,6 +53,23 @@ pub const DEFAULT_MAX_UNCOMMITTED: Duration = Duration::from_secs(1);
 /// bounded by `max_batch_bytes` as well.
 pub const DEFAULT_MAX_CHECKPOINT_SNAPSHOT_BYTES: usize = 8 * 1024 * 1024;
 
+/// When a durable match publishes a tick to its clients.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum DurablePublication {
+    /// A tick is published only after the batch carrying it commits, so no
+    /// client ever sees an uncommitted tick (ADR 0012, ADR 0016). The default.
+    #[default]
+    AfterCommit,
+    /// Every tick is published as soon as it is simulated, as a host without
+    /// persistence does, while its batch commits asynchronously (ADR 0018).
+    /// Batches still reach the committer in tick order, one in flight; the
+    /// uncommitted window and byte limits still stall the tick loop, now
+    /// bounding memory rather than visibility; a failed commit still fences
+    /// the writer. Clients may therefore have seen ticks that a crash or a
+    /// failed commit loses: recovery resumes at the last committed tick.
+    Immediate,
+}
+
 #[derive(Clone)]
 pub struct SnapshotPersistence {
     pub(crate) service: Arc<dyn SnapshotCommitter>,
@@ -60,6 +77,7 @@ pub struct SnapshotPersistence {
     pub(crate) max_batch_bytes: usize,
     pub(crate) max_uncommitted: Duration,
     pub(crate) max_checkpoint_snapshot_bytes: usize,
+    pub(crate) publication: DurablePublication,
 }
 impl SnapshotPersistence {
     /// Uses [`DEFAULT_MAX_UNCOMMITTED`]; see [`Self::with_max_uncommitted`].
@@ -82,7 +100,21 @@ impl SnapshotPersistence {
             max_batch_bytes,
             max_uncommitted: DEFAULT_MAX_UNCOMMITTED,
             max_checkpoint_snapshot_bytes: DEFAULT_MAX_CHECKPOINT_SNAPSHOT_BYTES,
+            publication: DurablePublication::AfterCommit,
         })
+    }
+
+    /// Selects when ticks are published (default
+    /// [`DurablePublication::AfterCommit`]). [`DurablePublication::Immediate`]
+    /// publishes each tick without waiting for its commit; see its
+    /// documentation and ADR 0018 for what recovery then means.
+    pub fn with_publication(mut self, publication: DurablePublication) -> Self {
+        self.publication = publication;
+        self
+    }
+
+    pub fn publication(&self) -> DurablePublication {
+        self.publication
     }
 
     /// Limits the canonical snapshot payload of each committed checkpoint
@@ -114,8 +146,11 @@ impl SnapshotPersistence {
     /// one (the tick being committed). When that many ticks are uncommitted,
     /// or the next batch would exceed `max_batch_bytes`, the tick loop waits
     /// for the in-flight commit (serial backpressure). `Duration::ZERO` keeps
-    /// strictly serial commits. Command and publication latency grows by at
-    /// most this window; nothing uncommitted is ever published.
+    /// strictly serial commits. Under [`DurablePublication::AfterCommit`]
+    /// command and publication latency grows by at most this window and
+    /// nothing uncommitted is ever published; under
+    /// [`DurablePublication::Immediate`] it bounds only the memory held for
+    /// uncommitted ticks.
     pub fn with_max_uncommitted(mut self, window: Duration) -> Self {
         self.max_uncommitted = window;
         self

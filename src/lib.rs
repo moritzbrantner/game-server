@@ -135,8 +135,9 @@ pub use host_transport::{
 pub use live_host::{ColdMatchResolver, LiveHostError, LiveMatchHost, LivePlacementFailure};
 #[cfg(feature = "transport")]
 pub use persistence::{
-    DEFAULT_MAX_CHECKPOINT_SNAPSHOT_BYTES, DEFAULT_MAX_UNCOMMITTED, PersistenceError,
-    SnapshotCommitBatch, SnapshotCommitFuture, SnapshotCommitter, SnapshotPersistence,
+    DEFAULT_MAX_CHECKPOINT_SNAPSHOT_BYTES, DEFAULT_MAX_UNCOMMITTED, DurablePublication,
+    PersistenceError, SnapshotCommitBatch, SnapshotCommitFuture, SnapshotCommitter,
+    SnapshotPersistence,
 };
 #[cfg(feature = "transport")]
 pub use recovery::{
