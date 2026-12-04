@@ -1160,3 +1160,180 @@ async fn canonical_checkpoints_over_a_configured_limit_fail_closed_before_storag
         host.stop().await;
     }
 }
+
+// Immediate publication (ADR 0018).
+
+fn immediate_host(timeout: Duration, window: Duration) -> Host {
+    host_from(CounterSimulation::default(), 2, |service| {
+        SnapshotPersistence::new(service, timeout, 1_000_000)
+            .unwrap()
+            .with_max_uncommitted(window)
+            .with_publication(crate::DurablePublication::Immediate)
+    })
+}
+/// Counts the publications sent since the last call, including those a
+/// lagging receiver skipped (the channel keeps only the latest frame).
+fn count_published(snapshots: &mut tokio::sync::broadcast::Receiver<SnapshotPublication>) -> u64 {
+    use tokio::sync::broadcast::error::TryRecvError;
+    let mut count = 0;
+    loop {
+        match snapshots.try_recv() {
+            Ok(publication) => {
+                assert_eq!(
+                    publication,
+                    SnapshotPublication::PlayerScoped,
+                    "connections project the live runtime, as without persistence"
+                );
+                count += 1;
+            }
+            Err(TryRecvError::Lagged(skipped)) => count += skipped,
+            Err(_) => return count,
+        }
+    }
+}
+
+#[test]
+fn publication_defaults_to_after_commit() {
+    let (requests, _) = mpsc::unbounded_channel();
+    let persistence = SnapshotPersistence::new(
+        Arc::new(ControlledCommit(requests)),
+        Duration::from_secs(1),
+        1000,
+    )
+    .unwrap();
+    assert_eq!(
+        persistence.publication(),
+        crate::DurablePublication::AfterCommit
+    );
+    assert_eq!(
+        persistence
+            .with_publication(crate::DurablePublication::Immediate)
+            .publication(),
+        crate::DurablePublication::Immediate
+    );
+}
+
+#[tokio::test]
+async fn immediate_publication_publishes_every_tick_before_its_commit_lands() {
+    let (host, id, mut requests) = immediate_host(Duration::from_secs(2), DEFAULT_WINDOW);
+    let hosted = host.get(&id).unwrap();
+    let mut snapshots = hosted.snapshots.subscribe();
+    host.claim().unwrap();
+    host.start().await;
+    let first = next(&mut requests).await;
+    assert_eq!(first.tick, 1);
+    wait_for_tick(&host, &id, 3).await;
+    host.submit_host_input(&id, 1, 1, &[9]).await.unwrap();
+    wait_for_tick(&host, &id, 6).await;
+    // Every simulated tick is published while the first commit is pending.
+    let published = count_published(&mut snapshots);
+    assert!(published >= 6, "published {published} ticks before commit");
+    assert!(
+        requests.try_recv().is_err(),
+        "one commit in flight per match"
+    );
+    assert!(
+        matches!(
+            host.checkpoint(&id).await,
+            Err(crate::LiveHostError::NotCommitted)
+        ),
+        "the checkpoint stays the last committed boundary"
+    );
+
+    first.reply.send(Ok(())).unwrap();
+    let second = next(&mut requests).await;
+    assert!(
+        second.tick >= 6,
+        "a batch carries every tick since the last"
+    );
+    let records = second.journal.records();
+    assert_eq!(
+        records
+            .iter()
+            .filter(|record| matches!(record, ReplayRecord::HostInputApplied { .. }))
+            .count(),
+        1
+    );
+    let committed = host.checkpoint(&id).await.unwrap();
+    assert_eq!(committed.current_tick, 1);
+    // Committed checkpoint + journal suffix still recovers deterministically.
+    let mut recovery = committed;
+    recovery.replay.append_journal(&second.journal).unwrap();
+    recovery.current_tick = second.tick;
+    recovery.sessions = second.checkpoint.sessions.clone();
+    let restored =
+        MatchRuntime::restore_from_recovery(CounterSimulation::default(), recovery).unwrap();
+    assert_eq!(
+        restored.snapshot().unwrap(),
+        baseline_snapshot(&second.checkpoint)
+    );
+    second.reply.send(Ok(())).unwrap();
+    next(&mut requests).await;
+    host.stop().await;
+}
+
+#[tokio::test]
+async fn immediate_publication_keeps_the_uncommitted_window_bound() {
+    // 150 ms at 20 Hz: at most three uncommitted ticks, published or not.
+    let (host, id, mut requests) =
+        immediate_host(Duration::from_secs(5), Duration::from_millis(150));
+    let hosted = host.get(&id).unwrap();
+    let mut snapshots = hosted.snapshots.subscribe();
+    host.claim().unwrap();
+    host.start().await;
+    let first = next(&mut requests).await;
+    wait_for_tick(&host, &id, 3).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(current_tick(&host, &id).await, 3, "the full window stalls");
+    assert_eq!(count_published(&mut snapshots), 3);
+    first.reply.send(Ok(())).unwrap();
+    let second = next(&mut requests).await;
+    assert_eq!(second.tick, 3);
+    wait_for_tick(&host, &id, 4).await;
+    assert!(count_published(&mut snapshots) >= 1, "ticking resumes");
+    second.reply.send(Ok(())).unwrap();
+    next(&mut requests).await;
+    host.stop().await;
+}
+
+#[tokio::test]
+async fn immediate_publication_failed_commit_still_fences_at_the_committed_boundary() {
+    let (host, id, mut requests) = immediate_host(Duration::from_secs(2), DEFAULT_WINDOW);
+    let hosted = host.get(&id).unwrap();
+    let mut snapshots = hosted.snapshots.subscribe();
+    let mut closed = hosted.shutdown.subscribe();
+    host.claim().unwrap();
+    host.start().await;
+    next(&mut requests).await.reply.send(Ok(())).unwrap();
+    let second = next(&mut requests).await;
+    wait_for_tick(&host, &id, second.tick + 3).await;
+    second
+        .reply
+        .send(Err(PersistenceError::new("uncertain database commit")))
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(2), closed.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    let published = count_published(&mut snapshots);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_unpublished(&mut snapshots);
+    assert!(requests.try_recv().is_err(), "no commit after the failure");
+    let mut runtime = hosted.runtime.lock().await;
+    let fenced_at = runtime.current_tick();
+    assert_eq!(published, fenced_at, "every simulated tick was published");
+    assert!(runtime.is_frozen());
+    assert!(runtime.advance_tick().is_err());
+    assert_eq!(
+        runtime.recovery_image().unwrap_err(),
+        RuntimeRecoveryError::PersistenceFailed
+    );
+    drop(runtime);
+    // Clients saw ticks past the committed boundary; recovery resumes there.
+    let committed = host.checkpoint(&id).await.unwrap().current_tick;
+    assert_eq!(committed, 1);
+    assert!(fenced_at > committed);
+    host.stop().await;
+}
+
+const DEFAULT_WINDOW: Duration = crate::DEFAULT_MAX_UNCOMMITTED;

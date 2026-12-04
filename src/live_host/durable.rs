@@ -1,14 +1,17 @@
 //! Pipelined durable commits (ADR 0016): the tick loop keeps simulating while
 //! one commit is in flight, within a bounded window, and publishes a tick only
-//! after the batch carrying it is durable.
+//! after the batch carrying it is durable, or, under
+//! [`DurablePublication::Immediate`] (ADR 0018), as soon as it is simulated.
 use super::HostedMatch;
-use crate::connection::{SnapshotPublication, committed_snapshot_publication};
+use crate::connection::{
+    SnapshotPublication, committed_snapshot_publication, snapshot_publication,
+};
 use crate::runtime_measurements::{
     self, RuntimeCounter, RuntimeMeasurements, RuntimeQueue, RuntimeTiming,
 };
 use crate::{
-    GameSimulation, MatchId, MatchRuntime, PersistenceError, SimulationSnapshot,
-    SnapshotCommitBatch, SnapshotPersistence,
+    DurablePublication, GameSimulation, MatchId, MatchRuntime, PersistenceError,
+    SimulationSnapshot, SnapshotCommitBatch, SnapshotPersistence, SnapshotScope,
 };
 use std::time::Instant;
 use std::{
@@ -36,7 +39,9 @@ pub(crate) enum DurableWindow {
 
 struct CapturedBatch {
     batch: SnapshotCommitBatch,
-    publication: SnapshotPublication,
+    /// The frames released when the batch commits; `None` under immediate
+    /// publication, which already published every tick of the batch.
+    publication: Option<SnapshotPublication>,
     /// Replay length at capture: the records the batch made durable.
     replay_end: usize,
 }
@@ -70,6 +75,31 @@ struct Pipeline<S: GameSimulation> {
 }
 
 impl<S: GameSimulation> Pipeline<S> {
+    fn immediate(&self) -> bool {
+        self.persistence.publication == DurablePublication::Immediate
+    }
+    /// Publishes a just-simulated tick without waiting for its commit, as a
+    /// host without persistence does: shared frames are encoded now,
+    /// player-scoped connections project the live runtime. Encoding failures
+    /// are reported and skipped there too; they are not durability failures.
+    fn publish_now(&self, scope: SnapshotScope, snapshot: &SimulationSnapshot) {
+        let publication = match scope {
+            SnapshotScope::PlayerScoped => Ok(SnapshotPublication::PlayerScoped),
+            SnapshotScope::Shared => {
+                snapshot_publication(scope, snapshot.clone(), self.measurements.as_ref())
+            }
+        };
+        match publication {
+            Ok(publication) => RuntimeMeasurements::time(
+                self.measurements.as_ref(),
+                RuntimeTiming::SnapshotPublication,
+                || {
+                    let _ = self.snapshots.send(publication);
+                },
+            ),
+            Err(error) => eprintln!("snapshot encoding failed for match {}: {error}", self.id),
+        }
+    }
     fn dirty(&self) -> bool {
         self.in_flight.is_some() || self.latest_tick > self.committed_tick
     }
@@ -164,19 +194,27 @@ impl<S: GameSimulation> Pipeline<S> {
             .ok_or_else(|| {
                 PersistenceError::new("persistence batch exceeds configured byte limit")
             })?;
-        let publication = committed_snapshot_publication(
-            runtime,
-            snapshot.clone(),
-            checkpoint
-                .sessions
-                .sessions
-                .iter()
-                .map(|session| session.player_id),
-            remaining,
-        )
-        .map_err(PersistenceError::new)?;
+        // Immediate publication already sent every tick of the batch: the
+        // batch carries no frames and the byte limit bounds storage only.
+        let publication = if self.immediate() {
+            None
+        } else {
+            Some(
+                committed_snapshot_publication(
+                    runtime,
+                    snapshot.clone(),
+                    checkpoint
+                        .sessions
+                        .sessions
+                        .iter()
+                        .map(|session| session.player_id),
+                    remaining,
+                )
+                .map_err(PersistenceError::new)?,
+            )
+        };
         self.pending_snapshot = None;
-        self.fixed_bytes = checkpoint_bytes + publication_bytes(&publication);
+        self.fixed_bytes = checkpoint_bytes + publication.as_ref().map_or(0, publication_bytes);
         self.pending_journal_bytes = 0;
         self.last_growth = 0;
         self.cursor = runtime.replay_len();
@@ -225,13 +263,15 @@ impl<S: GameSimulation> Pipeline<S> {
             // Retirement settles the in-flight commit but publishes nothing.
             return false;
         }
-        RuntimeMeasurements::time(
-            self.measurements.as_ref(),
-            RuntimeTiming::SnapshotPublication,
-            || {
-                let _ = self.snapshots.send(captured.publication);
-            },
-        );
+        if let Some(publication) = captured.publication {
+            RuntimeMeasurements::time(
+                self.measurements.as_ref(),
+                RuntimeTiming::SnapshotPublication,
+                || {
+                    let _ = self.snapshots.send(publication);
+                },
+            );
+        }
         self.start_pending(&mut runtime)
     }
 
@@ -301,11 +341,18 @@ impl<S: GameSimulation> Pipeline<S> {
         if runtime.is_frozen() {
             return self.flush_if_frozen(&mut runtime);
         }
+        let scope = runtime.snapshot_scope();
+        let immediate = self.immediate();
         let advanced = runtime
             .advance_tick()
             .map_err(|error| PersistenceError::new(error.to_string()));
         let result = advanced.and_then(|snapshot| {
             self.latest_tick = snapshot.tick;
+            if immediate {
+                // Published before its batch is captured or committed (ADR
+                // 0018); a failure below still fences the writer.
+                self.publish_now(scope, &snapshot);
+            }
             if let Some(measurements) = &self.measurements {
                 self.queued_since.get_or_insert_with(Instant::now);
                 measurements.record_depth(
