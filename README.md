@@ -88,7 +88,21 @@ Background tasks run on `wasm_bindgen_futures::spawn_local`; snapshot and reject
 
 Manual browser check: generate an ECDSA P-256 certificate valid at most 14 days (`openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -keyout key.pem -out cert.pem -days 10 -subj /CN=localhost -addext subjectAltName=IP:127.0.0.1`), run `GAME_SERVER_MATCH_IDS=m1 cargo run --bin game-server`, and connect a wasm page to `https://127.0.0.1:4433/game/matches/m1` with `server_certificate_hash` set to `openssl x509 -in cert.pem -outform der | openssl dgst -sha256`.
 
-For process-hosted matches, `serve_match_host*` owns one WebTransport listener and dispatches each canonical match/reconnect route to the matching `MatchHost` runtime. Unknown or malformed routes fail closed before admission. `GAME_SERVER_MATCH_IDS=alpha,beta` enables that mode in the demo server and serves `/game/matches/alpha` and `/game/matches/beta` from the same listener.
+For process-hosted matches, `MatchHostServer` owns one WebTransport listener and dispatches each canonical match/reconnect route to the matching `MatchHost` runtime. Unknown or malformed routes fail closed before admission. `GAME_SERVER_MATCH_IDS=alpha,beta` enables that mode in the demo server and serves `/game/matches/alpha` and `/game/matches/beta` from the same listener.
+
+`MatchHostServer` is the one entry point for every kind of host. It takes any `HostSource` (a `MatchHost`, `LiveMatchHost`, `PreparedMatchHost` or `PreparedLiveMatchHost`, each converting with `From`) and adds control, status and shutdown only when asked:
+
+```rust
+let (stop, shutdown) = tokio::sync::mpsc::channel(1);
+MatchHostServer::new(host, transport_config)
+    .control(my_control_service)      // optional, default RejectMatchControlService
+    .status(MatchHostStatusConfig { port: DEFAULT_HOST_STATUS_PORT }) // optional
+    .shutdown(shutdown)               // optional; each message requests a graceful drain
+    .serve()
+    .await?;                          // MatchHostServerError
+```
+
+Single-match applications use `SingleMatchServer::new(simulation, reconnect_grace_ticks, config)` the same way, with `.control`, `.shutdown` and `.measurements`.
 
 ## Snapshot visibility
 
@@ -144,7 +158,7 @@ See [the external simulation authority decision](docs/adr/0003-external-simulati
 
 Realtime game commands and latest authoritative snapshots use WebTransport datagrams; one-shot game commands can use the [reliable command lane](#reliable-command-lane). Transactional/session control uses an independent versioned request/response frame over bidirectional WebTransport streams that start with `GSCT`. Each payload is bounded to 4 KiB, each exchange is time-bounded to five seconds, and each connection can have at most four control exchanges in flight.
 
-Single-match applications opt in with `serve_with_control` or `serve_with_control_and_shutdown` and provide a `ControlService`. Hosted applications use `serve_match_host_with_control*` and provide a `MatchControlService`, which receives the validated `MatchId` in addition to the authenticated player ID and connection epoch. That preserves fencing identity even when different matches both allocate player ID 1. Neither control service has access to `GameSimulation`; authoritative game mutation therefore remains on the deterministic command/tick path.
+Single-match applications opt in with `SingleMatchServer::control` and provide a `ControlService`. Hosted applications use `MatchHostServer::control` and provide a `MatchControlService`, which receives the validated `MatchId` in addition to the authenticated player ID and connection epoch. That preserves fencing identity even when different matches both allocate player ID 1. Neither control service has access to `GameSimulation`; authoritative game mutation therefore remains on the deterministic command/tick path.
 
 Control handlers run off the async runtime. A server instance admits at most 64 handler executions at once, and that permit remains occupied until the synchronous handler actually exits even if its WebTransport exchange has already timed out. This prevents repeated transport timeouts from creating an unbounded tail of detached blocking work.
 
@@ -202,9 +216,9 @@ payloads are private recovery data and omitted from debug output.
 
 `MatchHost` owns a bounded set of homogeneous `MatchRuntime` instances inside one process. Match IDs are URL-safe ASCII identifiers capped at 64 bytes, iteration is deterministic, and placement fails closed on duplicate IDs, process drain, or configured match capacity. Failed placement returns a `PlacementFailure` containing the original ID and runtime intact, so authoritative state is never discarded merely because placement must be retried elsewhere. Existing per-match player capacity remains owned by each simulation/runtime rather than being duplicated in the host.
 
-`serve_match_host*` routes admission, reconnect, commands, authoritative snapshots, and reliable control to the addressed hosted runtime. Each match has an independent snapshot channel and tick loop; player/session numbering and command watermarks stay isolated by `MatchId`. The real-network acceptance starts two matches on one listener, proves both independently allocate player ID 1, verifies different command sequences converge only in their addressed match, checks match-scoped control identity, and rejects an unknown match route.
+`MatchHostServer` routes admission, reconnect, commands, authoritative snapshots, and reliable control to the addressed hosted runtime. Each match has an independent snapshot channel and tick loop; player/session numbering and command watermarks stay isolated by `MatchId`. The real-network acceptance starts two matches on one listener, proves both independently allocate player ID 1, verifies different command sequences converge only in their addressed match, checks match-scoped control identity, and rejects an unknown match route.
 
-For applications that create matches while serving, construct `LiveMatchHost::new(MatchHost::new(max_matches)?)`, retain a clone as the trusted management handle, and pass it to `serve_live_match_host_with_control_and_shutdown` or `serve_live_match_host_with_status_and_control_and_shutdown`. The live variants accept an empty host. `is_serving()` becomes true only after TLS and endpoint startup; placement before that point fails with `NotServing`. An empty live process is then ready to accept placement. Placement capacity is reported separately, so a full process can still be ready to serve its existing matches. Each status request observes current membership; retired IDs disappear from match status routes.
+For applications that create matches while serving, construct `LiveMatchHost::new(MatchHost::new(max_matches)?)`, retain a clone as the trusted management handle, and pass it to `MatchHostServer::new`. Live hosts accept an empty host. `is_serving()` becomes true only after TLS and endpoint startup; placement before that point fails with `NotServing`. An empty live process is then ready to accept placement. Placement capacity is reported separately, so a full process can still be ready to serve its existing matches. Each status request observes current membership; retired IDs disappear from match status routes.
 
 The consumer constructs the simulation and runtime, chooses the public match ID, and owns any game-specific creation policy, idempotency, and expiration policy. `place(id, runtime).await` serializes duplicate-ID, capacity, and process-drain checks inside the host and starts an independent tick task before returning. A failed placement returns `LivePlacementFailure`; `into_parts()` retains the supplied runtime intact. The trusted `inspect` callback can read a runtime under its lock, but must not block or publish private canonical data. Neither management capability is a browser credential, and gameplay changes still enter through the normal sequenced command path.
 
@@ -212,7 +226,7 @@ The consumer constructs the simulation and runtime, chooses the public match ID,
 
 Draining is explicit at both match and process level. Process shutdown marks the full host draining before the grace window, so new admissions fail while existing reconnects can still use their addressed runtime.
 
-Hosted serving can additionally expose a read-only HTTP status surface through `serve_match_host_with_status_and_control_and_shutdown`. The demo server enables it for `GAME_SERVER_MATCH_IDS` mode on `GAME_SERVER_STATUS_PORT` (default `8080`). The contract is versioned by `HOST_STATUS_CONTRACT_VERSION` and exposes:
+Hosted serving can additionally expose a read-only HTTP status surface through `MatchHostServer::status`. The demo server enables it for `GAME_SERVER_MATCH_IDS` mode on `GAME_SERVER_STATUS_PORT` (default `8080`). The contract is versioned by `HOST_STATUS_CONTRACT_VERSION` and exposes:
 
 ```text
 GET /healthz
@@ -247,7 +261,7 @@ For a simulation that supports canonical cold restore, implement `GameSimulation
 
 Capture performs no storage I/O and proves no durability: retain the previous durable checkpoint/journal until the new image and its reference have committed. A database/object-store adapter owns publication ordering, bounded journal retention and economic acknowledgement. Version 5 is selected only for logs containing a baseline; ordinary logs retain their version 1–4 bytes. Client wire and outer recovery-image versions are unchanged. See [canonical replay baselines](docs/adr/0011-canonical-replay-baselines.md).
 
-For process-hosted matches, use `prepare_match_host_for_recovery` plus `serve_prepared_match_host_with_status_and_control_and_shutdown`. The demo server enables this path with `GAME_SERVER_MATCH_IDS` and `GAME_SERVER_RECOVERY_DIR`; `GAME_SERVER_RECOVERY_PATH` remains single-match only.
+For process-hosted matches, pass the `PreparedMatchHost` from `prepare_match_host_for_recovery` to `MatchHostServer::new`. The demo server enables this path with `GAME_SERVER_MATCH_IDS` and `GAME_SERVER_RECOVERY_DIR`; `GAME_SERVER_RECOVERY_PATH` remains single-match only.
 
 A hosted recovery directory is a versioned bundle containing an exact sorted match manifest and one existing `RecoveryImage` per `MatchId`:
 
@@ -260,7 +274,7 @@ host.recovery/
 
 The complete configured match set must match the manifest exactly. Startup reads and validates every per-match image off the async runtime and fails closed if any image, manifest entry, or directory entry is missing, extra, malformed, or incompatible. The validated bundle is consumed only after the WebTransport endpoint has bound successfully, so a bind/TLS failure does not discard restart evidence.
 
-Dynamic applications use `prepare_live_match_host_for_recovery(fresh_ids, factory, max_matches, reconnect_grace_ticks, config)` and `serve_prepared_live_match_host_with_status_and_control_and_shutdown`. `PreparedLiveMatchHost::host()` supplies the management clone before serving. On a fresh start, the factory constructs the supplied initial IDs, which may be empty. On recovery, the bounded, sorted manifest supplies the complete ID set to the factory; fresh/default IDs are ignored so retired matches are not recreated. The consumer must reconstruct each ID's original rules/configuration. Replay and sessions are restored through the same verification path as static hosting. Empty bundles are valid and preserve empty membership; over-capacity or malformed manifests fail before the factory is called. Bundle consumption still happens only after endpoint binding succeeds.
+Dynamic applications use `prepare_live_match_host_for_recovery(fresh_ids, factory, max_matches, reconnect_grace_ticks, config)` and pass the `PreparedLiveMatchHost` to `MatchHostServer::new`. `PreparedLiveMatchHost::host()` supplies the management clone before serving. On a fresh start, the factory constructs the supplied initial IDs, which may be empty. On recovery, the bounded, sorted manifest supplies the complete ID set to the factory; fresh/default IDs are ignored so retired matches are not recreated. The consumer must reconstruct each ID's original rules/configuration. Replay and sessions are restored through the same verification path as static hosting. Empty bundles are valid and preserve empty membership; over-capacity or malformed manifests fail before the factory is called. Bundle consumption still happens only after endpoint binding succeeds.
 
 On graceful hosted shutdown, new admissions drain first. After the grace window every runtime is frozen, all per-match recovery images are produced, and the complete bundle is staged in a sibling temporary directory before one directory rename publishes it. If image creation or persistence fails, all frozen runtimes are resumed while the host remains drained/unready; existing sessions, reconnects, and deterministic ticks can therefore continue while a later shutdown signal retries persistence, without admitting new nondurable match state.
 
@@ -292,7 +306,7 @@ for window in host_measurements.snapshot() {
 }
 ```
 
-`LiveMatchHost::match_measurements` retrieves the scope of an active match. Standalone WebTransport applications can pass the handle to `serve_measured_with_control_and_shutdown`. A handle holds up to five one-second windows on a monotonic clock. The current window can still change and empty windows are omitted. Use a completed window's second to avoid double-counting when polling. The timing histograms, event counts and depth samples are fixed in number. They contain no match or player IDs, connection tokens, payloads, or replay data. Construct and retain handles only for the workloads you opt into measuring.
+`LiveMatchHost::match_measurements` retrieves the scope of an active match. Standalone WebTransport applications can pass the handle to `SingleMatchServer::measurements`. A handle holds up to five one-second windows on a monotonic clock. The current window can still change and empty windows are omitted. Use a completed window's second to avoid double-counting when polling. The timing histograms, event counts and depth samples are fixed in number. They contain no match or player IDs, connection tokens, payloads, or replay data. Construct and retain handles only for the workloads you opt into measuring.
 
 Elapsed times include scheduling and waiting where the operation crosses them. On Linux, synchronous adapter, encoding and checkpoint operations also report separate thread CPU samples. A zero CPU sample count indicates unavailable or elapsed-only measurement. For a missed deadline, the tick is at least one full period late when it can attempt its runtime lock. Durable ticks include commit backpressure in that lag. Runtime lock waiting is measured separately. Commit elapsed time covers the storage future, queue age counts time from the first pending snapshot until batch capture, and queue depth counts uncommitted ticks. Snapshot queue depth reports the subscription backlog and can include lagged entries. A successful transport enqueue measures work through the local transport API. Client delivery is a separate boundary. Some timings are nested, so their totals can overlap.
 

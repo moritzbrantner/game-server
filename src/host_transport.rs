@@ -2,11 +2,8 @@ use crate::browser::{BrowserAdmission, BrowserOriginAllowlist, BrowserRoutePrefi
 use crate::connection::{
     AdmissionRequest, ConnectionState, MAX_CONCURRENT_CONTROL_HANDLERS, handle_connection,
 };
-use crate::control::{
-    ControlContext, ControlService, ControlServiceError, MatchControlService,
-    RejectMatchControlService,
-};
-use crate::host::{MatchHost, MatchId};
+use crate::control::{ControlContext, ControlService, ControlServiceError, MatchControlService};
+use crate::host::MatchId;
 use crate::host_recovery::{MatchHostRecoveryPlan, consume_recovery_bundle, write_recovery_bundle};
 use crate::live_host::LiveMatchHost;
 use crate::recovery::RecoveryImage;
@@ -140,110 +137,10 @@ impl ControlService for HostedControl {
     }
 }
 
-pub async fn serve_match_host<S>(
-    host: MatchHost<S>,
-    config: MatchHostWebTransportConfig,
-) -> Result<(), MatchHostTransportError>
-where
-    S: GameSimulation,
-{
-    serve_match_host_with_control(host, RejectMatchControlService, config).await
-}
-
-pub async fn serve_match_host_with_control<S, C>(
-    host: MatchHost<S>,
-    control: C,
-    config: MatchHostWebTransportConfig,
-) -> Result<(), MatchHostTransportError>
-where
-    S: GameSimulation,
-    C: MatchControlService,
-{
-    let (shutdown_sender, shutdown_receiver) = mpsc::channel(1);
-    let result =
-        serve_match_host_with_control_and_shutdown(host, control, config, shutdown_receiver).await;
-    drop(shutdown_sender);
-    result
-}
-
-pub async fn serve_match_host_with_shutdown<S>(
-    host: MatchHost<S>,
-    config: MatchHostWebTransportConfig,
-    shutdown_requests: mpsc::Receiver<()>,
-) -> Result<(), MatchHostTransportError>
-where
-    S: GameSimulation,
-{
-    serve_match_host_with_control_and_shutdown(
-        host,
-        RejectMatchControlService,
-        config,
-        shutdown_requests,
-    )
-    .await
-}
-
-pub async fn serve_match_host_with_control_and_shutdown<S, C>(
-    host: MatchHost<S>,
-    control: C,
-    config: MatchHostWebTransportConfig,
-    shutdown_requests: mpsc::Receiver<()>,
-) -> Result<(), MatchHostTransportError>
-where
-    S: GameSimulation,
-    C: MatchControlService,
-{
-    serve_match_host_with_control_and_shutdown_notifying_ready(
-        host,
-        control,
-        config,
-        shutdown_requests,
-        None,
-        None,
-    )
-    .await
-}
-
-pub(crate) async fn serve_match_host_with_control_and_shutdown_notifying_ready<S, C>(
-    host: MatchHost<S>,
-    control: C,
-    config: MatchHostWebTransportConfig,
-    shutdown_requests: mpsc::Receiver<()>,
-    ready: Option<oneshot::Sender<()>>,
-    recovery: Option<MatchHostRecoveryPlan>,
-) -> Result<(), MatchHostTransportError>
-where
-    S: GameSimulation,
-    C: MatchControlService,
-{
-    serve_live_host_inner(
-        LiveMatchHost::new(host),
-        control,
-        config,
-        shutdown_requests,
-        ready,
-        recovery,
-        false,
-    )
-    .await
-}
-
-/// Serves a live management capability; empty hosts can accept placement once readiness is established.
-pub async fn serve_live_match_host_with_control_and_shutdown<
-    S: GameSimulation,
-    C: MatchControlService,
->(
+/// The one WebTransport serving loop behind [`crate::MatchHostServer`].
+pub(crate) async fn serve_live_host_inner<S: GameSimulation>(
     host: LiveMatchHost<S>,
-    control: C,
-    config: MatchHostWebTransportConfig,
-    shutdown: mpsc::Receiver<()>,
-) -> Result<(), MatchHostTransportError> {
-    serve_live_host_inner(host, control, config, shutdown, None, None, true).await
-}
-
-pub(crate) async fn serve_live_host_inner<S: GameSimulation, C: MatchControlService>(
-    host: LiveMatchHost<S>,
-    control: C,
+    control: Arc<dyn MatchControlService>,
     config: MatchHostWebTransportConfig,
     mut shutdown_requests: mpsc::Receiver<()>,
     ready: Option<oneshot::Sender<()>>,
@@ -319,7 +216,7 @@ pub(crate) async fn serve_live_host_inner<S: GameSimulation, C: MatchControlServ
 
     let state = HostedServerState {
         host,
-        control: Arc::new(control),
+        control,
         control_handlers: Arc::new(Semaphore::new(MAX_CONCURRENT_CONTROL_HANDLERS)),
     };
     state.host.start().await;
@@ -492,7 +389,10 @@ async fn resume_host_after_failed_recovery<S: GameSimulation>(state: &HostedServ
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{DEFAULT_RECONNECT_GRACE_TICKS, DemoSimulation, MatchRuntime};
+    use crate::{
+        DEFAULT_RECONNECT_GRACE_TICKS, DemoSimulation, MatchHost, MatchHostServer,
+        MatchHostServerError, MatchRuntime, RejectMatchControlService,
+    };
 
     fn config() -> MatchHostWebTransportConfig {
         MatchHostWebTransportConfig {
@@ -560,7 +460,7 @@ mod tests {
             let mut tasks = JoinSet::new();
             tasks.spawn(serve_live_host_inner(
                 host.clone(),
-                RejectMatchControlService,
+                Arc::new(RejectMatchControlService),
                 MatchHostWebTransportConfig {
                     port,
                     bind_ip: None,
@@ -734,7 +634,7 @@ mod tests {
             let mut tasks = JoinSet::new();
             tasks.spawn(serve_live_host_inner(
                 host.clone(),
-                RejectMatchControlService,
+                Arc::new(RejectMatchControlService),
                 MatchHostWebTransportConfig {
                     port,
                     bind_ip: None,
@@ -795,8 +695,13 @@ mod tests {
         let empty = MatchHost::<DemoSimulation>::new(1).unwrap();
         let (_, shutdown) = mpsc::channel(1);
         assert_eq!(
-            serve_match_host_with_shutdown(empty, config(), shutdown).await,
-            Err(MatchHostTransportError::EmptyHost)
+            MatchHostServer::new(empty, config())
+                .shutdown(shutdown)
+                .serve()
+                .await,
+            Err(MatchHostServerError::Transport(
+                MatchHostTransportError::EmptyHost
+            ))
         );
         let mut draining = MatchHost::new(1).unwrap();
         draining
@@ -808,8 +713,13 @@ mod tests {
         draining.begin_drain();
         let (_, shutdown) = mpsc::channel(1);
         assert_eq!(
-            serve_match_host_with_shutdown(draining, config(), shutdown).await,
-            Err(MatchHostTransportError::HostAlreadyDraining)
+            MatchHostServer::new(draining, config())
+                .shutdown(shutdown)
+                .serve()
+                .await,
+            Err(MatchHostServerError::Transport(
+                MatchHostTransportError::HostAlreadyDraining
+            ))
         );
     }
 

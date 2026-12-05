@@ -35,6 +35,8 @@ pub mod host_transport;
 #[cfg(feature = "transport")]
 pub mod live_host;
 #[cfg(feature = "transport")]
+pub mod match_host_server;
+#[cfg(feature = "transport")]
 pub mod persistence;
 #[cfg(feature = "transport")]
 pub mod recovery;
@@ -118,21 +120,14 @@ pub use host_recovery::{
 };
 #[cfg(feature = "transport")]
 pub use host_status::{
-    DEFAULT_HOST_STATUS_PORT, HOST_STATUS_CONTRACT_VERSION, HostStatusServerError,
-    MatchHostStatusConfig, serve_live_match_host_with_status_and_control_and_shutdown,
-    serve_match_host_with_status_and_control_and_shutdown,
-    serve_prepared_live_match_host_with_status_and_control_and_shutdown,
-    serve_prepared_match_host_with_status_and_control_and_shutdown,
+    DEFAULT_HOST_STATUS_PORT, HOST_STATUS_CONTRACT_VERSION, MatchHostStatusConfig,
 };
 #[cfg(feature = "transport")]
-pub use host_transport::{
-    MatchHostTransportError, MatchHostWebTransportConfig,
-    serve_live_match_host_with_control_and_shutdown, serve_match_host,
-    serve_match_host_with_control, serve_match_host_with_control_and_shutdown,
-    serve_match_host_with_shutdown,
-};
+pub use host_transport::{MatchHostTransportError, MatchHostWebTransportConfig};
 #[cfg(feature = "transport")]
 pub use live_host::{ColdMatchResolver, LiveHostError, LiveMatchHost, LivePlacementFailure};
+#[cfg(feature = "transport")]
+pub use match_host_server::{HostSource, MatchHostServer, MatchHostServerError};
 #[cfg(feature = "transport")]
 pub use persistence::{
     DEFAULT_MAX_CHECKPOINT_SNAPSHOT_BYTES, DEFAULT_MAX_UNCOMMITTED, DurablePublication,
@@ -153,10 +148,7 @@ pub use replay_baseline::{ReplayBaseline, ReplayPlayerWatermarks};
 #[cfg(feature = "transport")]
 pub use runtime::{CommandOutcome, MatchRuntime, RuntimeError, RuntimeRecoveryError};
 #[cfg(feature = "transport")]
-pub use transport::{
-    TransportError, WebTransportConfig, serve, serve_measured_with_control_and_shutdown,
-    serve_with_control, serve_with_control_and_shutdown, serve_with_shutdown,
-};
+pub use transport::{SingleMatchServer, TransportError, WebTransportConfig};
 
 #[cfg(all(test, feature = "transport"))]
 mod benchmarks;
