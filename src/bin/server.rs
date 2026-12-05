@@ -1,11 +1,9 @@
 use game_server::{
     BrowserRoutePrefix, ControlContext, ControlService, ControlServiceError,
-    DEFAULT_HOST_STATUS_PORT, DEFAULT_RECONNECT_GRACE_TICKS, DemoSimulation, MatchControlService,
-    MatchHost, MatchHostRecoveryConfig, MatchHostStatusConfig, MatchHostWebTransportConfig,
-    MatchId, MatchRuntime, WebTransportConfig, prepare_match_host_for_recovery,
-    serve_match_host_with_status_and_control_and_shutdown,
-    serve_prepared_match_host_with_status_and_control_and_shutdown,
-    serve_with_control_and_shutdown,
+    DEFAULT_HOST_STATUS_PORT, DEFAULT_RECONNECT_GRACE_TICKS, DemoSimulation, HostSource,
+    MatchControlService, MatchHost, MatchHostRecoveryConfig, MatchHostServer,
+    MatchHostStatusConfig, MatchHostWebTransportConfig, MatchId, MatchRuntime, SingleMatchServer,
+    WebTransportConfig, prepare_match_host_for_recovery,
 };
 use std::env;
 use std::error::Error;
@@ -108,27 +106,20 @@ async fn main() -> Result<(), Box<dyn Error>> {
         };
         let status_config = MatchHostStatusConfig { port: status_port };
 
-        if let Some(directory) = recovery_directory {
+        let host: HostSource<_> = if let Some(directory) = recovery_directory {
             let max_matches = match_ids.len();
             let matches = match_ids
                 .into_iter()
                 .map(|match_id| (match_id, DemoSimulation::new()))
                 .collect();
-            let prepared = prepare_match_host_for_recovery(
+            prepare_match_host_for_recovery(
                 matches,
                 max_matches,
                 DEFAULT_RECONNECT_GRACE_TICKS,
                 MatchHostRecoveryConfig { directory },
             )
-            .await?;
-            serve_prepared_match_host_with_status_and_control_and_shutdown(
-                prepared,
-                DemoControlService,
-                transport_config,
-                status_config,
-                shutdown_receiver,
-            )
-            .await?;
+            .await?
+            .into()
         } else {
             let mut host = MatchHost::new(match_ids.len())?;
             for match_id in match_ids {
@@ -137,15 +128,14 @@ async fn main() -> Result<(), Box<dyn Error>> {
                     MatchRuntime::new(DemoSimulation::new(), DEFAULT_RECONNECT_GRACE_TICKS),
                 )?;
             }
-            serve_match_host_with_status_and_control_and_shutdown(
-                host,
-                DemoControlService,
-                transport_config,
-                status_config,
-                shutdown_receiver,
-            )
+            host.into()
+        };
+        MatchHostServer::new(host, transport_config)
+            .control(DemoControlService)
+            .status(status_config)
+            .shutdown(shutdown_receiver)
+            .serve()
             .await?;
-        }
     } else {
         if recovery_directory.is_some() {
             return Err(
@@ -160,9 +150,8 @@ async fn main() -> Result<(), Box<dyn Error>> {
             }
             None => session_path,
         };
-        serve_with_control_and_shutdown(
+        SingleMatchServer::new(
             DemoSimulation::new(),
-            DemoControlService,
             DEFAULT_RECONNECT_GRACE_TICKS,
             WebTransportConfig {
                 port,
@@ -172,8 +161,10 @@ async fn main() -> Result<(), Box<dyn Error>> {
                 recovery_path,
                 drain_grace,
             },
-            shutdown_receiver,
         )
+        .control(DemoControlService)
+        .shutdown(shutdown_receiver)
+        .serve()
         .await?;
     }
     Ok(())

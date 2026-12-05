@@ -61,123 +61,85 @@ impl fmt::Display for TransportError {
 
 impl Error for TransportError {}
 
-pub async fn serve<S>(
+/// Serves one match over WebTransport at `config.session_path`.
+///
+/// ```no_run
+/// # use game_server::*;
+/// # async fn run(config: WebTransportConfig) -> Result<(), TransportError> {
+/// let (_stop, shutdown) = tokio::sync::mpsc::channel(1);
+/// SingleMatchServer::new(DemoSimulation::new(), DEFAULT_RECONNECT_GRACE_TICKS, config)
+///     .control(RejectControlService) // default
+///     .shutdown(shutdown)
+///     .serve()
+///     .await
+/// # }
+/// ```
+///
+/// Each message on the shutdown receiver requests a graceful drain. If writing
+/// `config.recovery_path` fails, serving resumes and a later request retries.
+/// Without [`shutdown`](Self::shutdown) the server runs until it fails.
+pub struct SingleMatchServer<S: GameSimulation> {
     simulation: S,
     reconnect_grace_ticks: u64,
     config: WebTransportConfig,
-) -> Result<(), TransportError>
-where
-    S: GameSimulation,
-{
-    serve_with_control(
-        simulation,
-        RejectControlService,
-        reconnect_grace_ticks,
-        config,
-    )
-    .await
+    control: Arc<dyn ControlService>,
+    shutdown: Option<mpsc::Receiver<()>>,
+    measurements: Option<RuntimeMeasurements>,
 }
 
-pub async fn serve_with_control<S, C>(
-    simulation: S,
-    control: C,
-    reconnect_grace_ticks: u64,
-    config: WebTransportConfig,
-) -> Result<(), TransportError>
-where
-    S: GameSimulation,
-    C: ControlService,
-{
-    let (shutdown_sender, shutdown_receiver) = mpsc::channel(1);
-    let result = serve_with_control_and_shutdown(
-        simulation,
-        control,
-        reconnect_grace_ticks,
-        config,
-        shutdown_receiver,
-    )
-    .await;
-    drop(shutdown_sender);
-    result
+impl<S: GameSimulation> SingleMatchServer<S> {
+    pub fn new(simulation: S, reconnect_grace_ticks: u64, config: WebTransportConfig) -> Self {
+        Self {
+            simulation,
+            reconnect_grace_ticks,
+            config,
+            control: Arc::new(RejectControlService),
+            shutdown: None,
+            measurements: None,
+        }
+    }
+
+    /// Handles reliable control requests; the default rejects them all.
+    pub fn control(mut self, control: impl ControlService) -> Self {
+        self.control = Arc::new(control);
+        self
+    }
+
+    /// Drains and stops gracefully on each message received.
+    pub fn shutdown(mut self, requests: mpsc::Receiver<()>) -> Self {
+        self.shutdown = Some(requests);
+        self
+    }
+
+    /// Records opt-in runtime measurements into `measurements`.
+    pub fn measurements(mut self, measurements: RuntimeMeasurements) -> Self {
+        self.measurements = Some(measurements);
+        self
+    }
+
+    pub async fn serve(self) -> Result<(), TransportError> {
+        // Without a caller-owned receiver, keep a sender alive so the channel never closes.
+        let (_never_sent, default_shutdown) = mpsc::channel(1);
+        serve_inner(
+            self.simulation,
+            self.control,
+            self.reconnect_grace_ticks,
+            self.config,
+            self.shutdown.unwrap_or(default_shutdown),
+            self.measurements,
+        )
+        .await
+    }
 }
 
-pub async fn serve_with_shutdown<S>(
+async fn serve_inner<S: GameSimulation>(
     simulation: S,
-    reconnect_grace_ticks: u64,
-    config: WebTransportConfig,
-    shutdown_requests: mpsc::Receiver<()>,
-) -> Result<(), TransportError>
-where
-    S: GameSimulation,
-{
-    serve_with_control_and_shutdown(
-        simulation,
-        RejectControlService,
-        reconnect_grace_ticks,
-        config,
-        shutdown_requests,
-    )
-    .await
-}
-
-pub async fn serve_with_control_and_shutdown<S, C>(
-    simulation: S,
-    control: C,
-    reconnect_grace_ticks: u64,
-    config: WebTransportConfig,
-    shutdown_requests: mpsc::Receiver<()>,
-) -> Result<(), TransportError>
-where
-    S: GameSimulation,
-    C: ControlService,
-{
-    serve_inner(
-        simulation,
-        control,
-        reconnect_grace_ticks,
-        config,
-        shutdown_requests,
-        None,
-    )
-    .await
-}
-
-/// Serves a single match with opt-in runtime measurements.
-pub async fn serve_measured_with_control_and_shutdown<S, C>(
-    simulation: S,
-    control: C,
-    reconnect_grace_ticks: u64,
-    config: WebTransportConfig,
-    shutdown_requests: mpsc::Receiver<()>,
-    measurements: RuntimeMeasurements,
-) -> Result<(), TransportError>
-where
-    S: GameSimulation,
-    C: ControlService,
-{
-    serve_inner(
-        simulation,
-        control,
-        reconnect_grace_ticks,
-        config,
-        shutdown_requests,
-        Some(measurements),
-    )
-    .await
-}
-
-async fn serve_inner<S, C>(
-    simulation: S,
-    control: C,
+    control: Arc<dyn ControlService>,
     reconnect_grace_ticks: u64,
     config: WebTransportConfig,
     mut shutdown_requests: mpsc::Receiver<()>,
     measurements: Option<RuntimeMeasurements>,
-) -> Result<(), TransportError>
-where
-    S: GameSimulation,
-    C: ControlService,
-{
+) -> Result<(), TransportError> {
     if simulation.tick_hz() == 0 {
         return Err(TransportError::InvalidTickRate);
     }
@@ -212,7 +174,7 @@ where
     let state = ServerState {
         measurements,
         runtime: Arc::new(Mutex::new(runtime)),
-        control: Arc::new(control),
+        control,
         control_handlers: Arc::new(Semaphore::new(MAX_CONCURRENT_CONTROL_HANDLERS)),
         snapshots,
         shutdown,

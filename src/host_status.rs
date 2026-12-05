@@ -1,10 +1,9 @@
 use crate::LiveMatchHost;
 use crate::MatchControlService;
-use crate::host::{MatchHost, MatchId};
-use crate::host_recovery::{MatchHostRecoveryPlan, PreparedLiveMatchHost, PreparedMatchHost};
-use crate::host_transport::{
-    MatchHostTransportError, MatchHostWebTransportConfig, serve_live_host_inner,
-};
+use crate::host::MatchId;
+use crate::host_recovery::MatchHostRecoveryPlan;
+use crate::host_transport::{MatchHostWebTransportConfig, serve_live_host_inner};
+use crate::match_host_server::MatchHostServerError;
 use crate::simulation::GameSimulation;
 use hyper::body::Incoming;
 use hyper::server::conn::http1;
@@ -12,8 +11,6 @@ use hyper::service::service_fn;
 use hyper::{Method, Request, Response, StatusCode, header};
 use hyper_util::rt::{TokioIo, TokioTimer};
 use std::convert::Infallible;
-use std::error::Error;
-use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -43,47 +40,6 @@ const HTTP_READ_BUFFER_BYTES: usize = 8 * 1024;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct MatchHostStatusConfig {
     pub port: u16,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub enum HostStatusServerError {
-    Bind(String),
-    Serve(String),
-    Task(String),
-    ExitedUnexpectedly,
-    Transport(MatchHostTransportError),
-}
-
-impl fmt::Display for HostStatusServerError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Bind(error) => write!(formatter, "host status listener bind failed: {error}"),
-            Self::Serve(error) => write!(formatter, "host status listener failed: {error}"),
-            Self::Task(error) => write!(formatter, "host status task failed: {error}"),
-            Self::ExitedUnexpectedly => {
-                write!(
-                    formatter,
-                    "host status listener exited before transport stopped"
-                )
-            }
-            Self::Transport(error) => error.fmt(formatter),
-        }
-    }
-}
-
-impl Error for HostStatusServerError {
-    fn source(&self) -> Option<&(dyn Error + 'static)> {
-        match self {
-            Self::Transport(error) => Some(error),
-            _ => None,
-        }
-    }
-}
-
-impl From<MatchHostTransportError> for HostStatusServerError {
-    fn from(error: MatchHostTransportError) -> Self {
-        Self::Transport(error)
-    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -225,117 +181,22 @@ impl StatusState {
     }
 }
 
-pub async fn serve_match_host_with_status_and_control_and_shutdown<S, C>(
-    host: MatchHost<S>,
-    control: C,
-    transport_config: MatchHostWebTransportConfig,
-    status_config: MatchHostStatusConfig,
-    shutdown_requests: mpsc::Receiver<()>,
-) -> Result<(), HostStatusServerError>
-where
-    S: GameSimulation,
-    C: MatchControlService,
-{
-    serve_match_host_with_status_control_shutdown_inner(
-        LiveMatchHost::new(host),
-        control,
-        transport_config,
-        status_config,
-        shutdown_requests,
-        None,
-        false,
-    )
-    .await
-}
-
-pub async fn serve_prepared_match_host_with_status_and_control_and_shutdown<S, C>(
-    prepared: PreparedMatchHost<S>,
-    control: C,
-    transport_config: MatchHostWebTransportConfig,
-    status_config: MatchHostStatusConfig,
-    shutdown_requests: mpsc::Receiver<()>,
-) -> Result<(), HostStatusServerError>
-where
-    S: GameSimulation,
-    C: MatchControlService,
-{
-    let PreparedMatchHost { host, recovery } = prepared;
-    serve_match_host_with_status_control_shutdown_inner(
-        LiveMatchHost::new(host),
-        control,
-        transport_config,
-        status_config,
-        shutdown_requests,
-        Some(recovery),
-        false,
-    )
-    .await
-}
-
-/// Serve a host whose trusted application can place and retire matches while running.
-/// An empty live host is ready once transport is listening; capacity remains a separate fact.
-pub async fn serve_live_match_host_with_status_and_control_and_shutdown<S, C>(
+/// Serves the transport and the status listener together; see [`crate::MatchHostServer::status`].
+pub(crate) async fn serve_live_host_with_status<S>(
     host: LiveMatchHost<S>,
-    control: C,
-    transport_config: MatchHostWebTransportConfig,
-    status_config: MatchHostStatusConfig,
-    shutdown_requests: mpsc::Receiver<()>,
-) -> Result<(), HostStatusServerError>
-where
-    S: GameSimulation,
-    C: MatchControlService,
-{
-    serve_match_host_with_status_control_shutdown_inner(
-        host,
-        control,
-        transport_config,
-        status_config,
-        shutdown_requests,
-        None,
-        true,
-    )
-    .await
-}
-
-pub async fn serve_prepared_live_match_host_with_status_and_control_and_shutdown<S, C>(
-    prepared: PreparedLiveMatchHost<S>,
-    control: C,
-    transport_config: MatchHostWebTransportConfig,
-    status_config: MatchHostStatusConfig,
-    shutdown_requests: mpsc::Receiver<()>,
-) -> Result<(), HostStatusServerError>
-where
-    S: GameSimulation,
-    C: MatchControlService,
-{
-    serve_match_host_with_status_control_shutdown_inner(
-        prepared.host,
-        control,
-        transport_config,
-        status_config,
-        shutdown_requests,
-        Some(prepared.recovery),
-        true,
-    )
-    .await
-}
-
-async fn serve_match_host_with_status_control_shutdown_inner<S, C>(
-    host: LiveMatchHost<S>,
-    control: C,
+    control: Arc<dyn MatchControlService>,
     transport_config: MatchHostWebTransportConfig,
     status_config: MatchHostStatusConfig,
     mut shutdown_requests: mpsc::Receiver<()>,
     recovery: Option<MatchHostRecoveryPlan>,
     allow_empty: bool,
-) -> Result<(), HostStatusServerError>
+) -> Result<(), MatchHostServerError>
 where
     S: GameSimulation,
-    C: MatchControlService,
 {
     let listener = TcpListener::bind(status_bind_address(&transport_config, status_config))
         .await
-        .map_err(|error| HostStatusServerError::Bind(error.to_string()))?;
+        .map_err(|error| MatchHostServerError::Bind(error.to_string()))?;
     let state = Arc::new(StatusState::starting(host.max_matches(), allow_empty));
     let (transport_shutdown_sender, transport_shutdown_receiver) = mpsc::channel(4);
     let (status_stop_sender, status_stop_receiver) = mpsc::channel(1);
@@ -392,7 +253,7 @@ where
         }
         status_result = &mut status_task => {
             let status_result = status_result
-                .map_err(|error| HostStatusServerError::Task(error.to_string()))?;
+                .map_err(|error| MatchHostServerError::Task(error.to_string()))?;
             state.begin_process_drain();
             let _ = transport_shutdown_sender.send(()).await;
             let transport_result = transport.await;
@@ -401,7 +262,7 @@ where
             let _ = shutdown_forwarder.await;
             transport_result?;
             match status_result {
-                Ok(()) => Err(HostStatusServerError::ExitedUnexpectedly),
+                Ok(()) => Err(MatchHostServerError::ExitedUnexpectedly),
                 Err(error) => Err(error),
             }
         }
@@ -422,10 +283,10 @@ fn status_bind_address(
 }
 
 async fn join_status_task(
-    task: &mut JoinHandle<Result<(), HostStatusServerError>>,
-) -> Result<(), HostStatusServerError> {
+    task: &mut JoinHandle<Result<(), MatchHostServerError>>,
+) -> Result<(), MatchHostServerError> {
     task.await
-        .map_err(|error| HostStatusServerError::Task(error.to_string()))?
+        .map_err(|error| MatchHostServerError::Task(error.to_string()))?
 }
 
 async fn serve_status_listener<S: GameSimulation>(
@@ -433,7 +294,7 @@ async fn serve_status_listener<S: GameSimulation>(
     state: Arc<StatusState>,
     host: LiveMatchHost<S>,
     mut stop: mpsc::Receiver<()>,
-) -> Result<(), HostStatusServerError> {
+) -> Result<(), MatchHostServerError> {
     let connections = Arc::new(Semaphore::new(MAX_CONCURRENT_STATUS_CONNECTIONS));
     let mut http = http1::Builder::new();
     http.timer(TokioTimer::new())
@@ -446,7 +307,7 @@ async fn serve_status_listener<S: GameSimulation>(
             _ = requests.join_next(), if !requests.is_empty() => {},
             accepted = listener.accept() => {
                 let (stream, _) = accepted
-                    .map_err(|error| HostStatusServerError::Serve(error.to_string()))?;
+                    .map_err(|error| MatchHostServerError::Serve(error.to_string()))?;
                 let Ok(permit) = Arc::clone(&connections).try_acquire_owned() else {
                     continue;
                 };
@@ -603,9 +464,8 @@ mod tests {
 
     use crate::test_support::TestDirectory;
     use crate::{
-        BrowserRoutePrefix, DemoSimulation, MatchHostRecoveryConfig, MatchRuntime,
-        RejectMatchControlService, WELCOME_BYTES, decode_welcome,
-        prepare_live_match_host_for_recovery,
+        BrowserRoutePrefix, DemoSimulation, MatchHost, MatchHostRecoveryConfig, MatchHostServer,
+        MatchRuntime, WELCOME_BYTES, decode_welcome, prepare_live_match_host_for_recovery,
     };
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpStream;
@@ -707,14 +567,11 @@ mod tests {
             let mut tasks = JoinSet::new();
             let first_config = config.clone();
             tasks.spawn(async move {
-                serve_prepared_live_match_host_with_status_and_control_and_shutdown(
-                    prepared,
-                    RejectMatchControlService,
-                    first_config,
-                    MatchHostStatusConfig { port: status_port },
-                    receiver,
-                )
-                .await
+                MatchHostServer::new(prepared, first_config)
+                    .status(MatchHostStatusConfig { port: status_port })
+                    .shutdown(receiver)
+                    .serve()
+                    .await
             });
             while !host.is_serving() {
                 tokio::task::yield_now().await;
@@ -833,14 +690,11 @@ mod tests {
             assert_eq!(recovered.statuses().await[0].id, alpha);
             let (shutdown, receiver) = mpsc::channel(1);
             tasks.spawn(async move {
-                serve_prepared_live_match_host_with_status_and_control_and_shutdown(
-                    prepared,
-                    RejectMatchControlService,
-                    config,
-                    MatchHostStatusConfig { port: status_port },
-                    receiver,
-                )
-                .await
+                MatchHostServer::new(prepared, config)
+                    .status(MatchHostStatusConfig { port: status_port })
+                    .shutdown(receiver)
+                    .serve()
+                    .await
             });
             while !recovered.is_serving() {
                 tokio::select! {

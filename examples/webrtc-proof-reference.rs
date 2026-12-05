@@ -94,20 +94,22 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let (stop, shutdown) = tokio::sync::mpsc::channel(1);
     let serving = host.clone();
     let mut tasks = JoinSet::new();
-    tasks.spawn(serve_live_match_host_with_control_and_shutdown(
-        serving,
-        RejectMatchControlService,
-        MatchHostWebTransportConfig {
-            port,
-            bind_ip: None,
-            certificate_pem: certificate,
-            private_key_pem: key,
-            route_prefix: prefix,
-            allowed_origins: None,
-            drain_grace: Duration::ZERO,
-        },
-        shutdown,
-    ));
+    tasks.spawn(
+        MatchHostServer::new(
+            serving,
+            MatchHostWebTransportConfig {
+                port,
+                bind_ip: None,
+                certificate_pem: certificate,
+                private_key_pem: key,
+                route_prefix: prefix,
+                allowed_origins: None,
+                drain_grace: Duration::ZERO,
+            },
+        )
+        .shutdown(shutdown)
+        .serve(),
+    );
     while !host.is_serving() {
         tokio::time::sleep(Duration::from_millis(1)).await;
     }
