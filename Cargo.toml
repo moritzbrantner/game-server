@@ -37,7 +37,7 @@ default = ["transport"]
 # The native host: WebTransport serving, match hosting, replay and recovery.
 # Without it the crate is the client wire layer (frame codecs, snapshot
 # reassembly, browser routes, control frames) and builds for wasm32-unknown-unknown.
-transport = ["dep:ring", "dep:rustix", "dep:tokio", "dep:wtransport"]
+transport = ["dep:hyper", "dep:hyper-util", "dep:ring", "dep:rustix", "dep:tokio", "dep:wtransport"]
 # Browser WebTransport client adapter (wasm32 in a browser), usable with
 # `default-features = false`. Binds WebTransport directly with wasm-bindgen,
 # so consumers need no `--cfg=web_sys_unstable_apis`.
@@ -48,6 +48,8 @@ webrtc-transport = ["transport", "dep:async-trait", "dep:bytes", "dep:futures-ut
 [dependencies]
 async-trait = { version = "0.1.89", optional = true }
 bytes = { version = "1.11", optional = true }
+hyper = { version = "1.9", optional = true, features = ["http1", "server"] }
+hyper-util = { version = "0.1.20", optional = true, features = ["tokio"] }
 futures-util = { version = "0.3.31", optional = true, features = ["sink"] }
 reqwest = { version = "0.13.5", optional = true, default-features = false, features = ["json", "rustls-no-provider"] }
 rustls = { version = "0.23", optional = true, default-features = false, features = ["ring", "std", "tls12"] }
