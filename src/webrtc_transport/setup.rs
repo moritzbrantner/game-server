@@ -117,6 +117,9 @@ impl Lobby {
     fn http() -> Result<reqwest::Client> {
         if rustls::crypto::CryptoProvider::get_default().is_none() {
             // Another caller may install a provider concurrently; preserve it.
+            // rustls 0.23.48 deprecates the ring provider for lacking post-quantum key
+            // exchange; the transports (wtransport, quinn) stay on ring, so keep it here too.
+            #[allow(deprecated)]
             let _ = rustls::crypto::ring::default_provider().install_default();
         }
         reqwest::Client::builder()
