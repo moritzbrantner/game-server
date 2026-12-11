@@ -72,7 +72,7 @@ rustix = { version = "1.1.6", features = ["time"], optional = true }
 # Self-signed identities let tests run real WebTransport sessions on loopback.
 wtransport = { version = "=0.7.2", default-features = false, features = ["quinn", "ring", "self-signed"] }
 # Paused virtual time measures pipelined commits deterministically.
-tokio = { version = "=1.54.1", features = ["test-util"] }
+tokio = { version = "=1.54.2", features = ["test-util"] }
 
 [lints.rust]
 unsafe_code = "forbid"
