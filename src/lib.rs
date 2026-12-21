@@ -154,6 +154,9 @@ pub use transport::{SingleMatchServer, TransportError, WebTransportConfig};
 mod benchmarks;
 
 #[cfg(all(test, feature = "transport"))]
+mod scaling_benchmarks;
+
+#[cfg(all(test, feature = "transport"))]
 mod test_support;
 
 #[cfg(all(test, feature = "transport"))]
