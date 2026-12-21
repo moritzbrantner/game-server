@@ -736,7 +736,7 @@ fn mixed_lane_history_round_trips_through_replay_encoding_and_verification() {
         ]
     );
 
-    assert_eq!(REPLAY_FORMAT_VERSION, 5);
+    assert_eq!(REPLAY_FORMAT_VERSION, 6);
     let encoded = log.encode().unwrap();
     assert_eq!(&encoded[..4], b"GSRP");
     assert_eq!(
