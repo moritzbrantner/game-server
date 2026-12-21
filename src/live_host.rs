@@ -288,6 +288,32 @@ impl<S: GameSimulation> LiveMatchHost<S> {
             .map_err(LiveHostError::Runtime)
     }
 
+    /// Submits trusted match-level server data, for example from a host timer.
+    /// Needs no admitted player and no connection epoch; serving, drain, freeze
+    /// and retirement are checked under the runtime lock as for
+    /// [`LiveMatchHost::submit_host_input`].
+    pub async fn submit_match_input(
+        &self,
+        id: &MatchId,
+        payload: &[u8],
+    ) -> Result<(), LiveHostError> {
+        let gate = self.inner.gate.read().await;
+        if !self.is_serving() {
+            return Err(LiveHostError::NotServing);
+        }
+        if *gate {
+            return Err(LiveHostError::Draining);
+        }
+        let hosted = self.get(id).ok_or(LiveHostError::UnknownMatch)?;
+        let mut runtime = hosted.runtime.lock().await;
+        if hosted.retired.load(Ordering::Acquire) {
+            return Err(LiveHostError::UnknownMatch);
+        }
+        runtime
+            .submit_match_input(payload)
+            .map_err(LiveHostError::Runtime)
+    }
+
     /// Failed placement returns the original runtime intact. Routing and task start precede return.
     /// With persistence enabled, the caller must establish the initial durable recovery basis first.
     pub async fn place(

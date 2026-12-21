@@ -212,6 +212,15 @@ logs retain their version 1–3 encoding. Older readers reject version 4. Recove
 images retain their outer format and embed the versioned replay log. Host input
 payloads are private recovery data and omitted from debug output.
 
+Data that belongs to the whole match rather than a player, such as the server's
+calendar day, goes through `MatchRuntime::submit_match_input(payload)` /
+`LiveMatchHost::submit_match_input(match_id, payload)` and
+`GameSimulation::apply_match_input`. It needs no admitted player or connection
+epoch, so it reaches a match nobody is connected to, with the same ordering,
+atomicity, drain/freeze/retirement checks and default rejection. Logs containing
+match inputs encode as replay version 6 (record kind 9). See
+[the match-level input decision](docs/adr/0019-match-level-trusted-inputs.md).
+
 ## Multi-match host
 
 `MatchHost` owns a bounded set of homogeneous `MatchRuntime` instances inside one process. Match IDs are URL-safe ASCII identifiers capped at 64 bytes, iteration is deterministic, and placement fails closed on duplicate IDs, process drain, or configured match capacity. Failed placement returns a `PlacementFailure` containing the original ID and runtime intact, so authoritative state is never discarded merely because placement must be retried elsewhere. Existing per-match player capacity remains owned by each simulation/runtime rather than being duplicated in the host.

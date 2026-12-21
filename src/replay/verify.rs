@@ -160,6 +160,15 @@ pub(crate) fn replay_into<S: GameSimulation>(
                 }
                 simulation.apply_host_input(*player_id, payload)?;
             }
+            ReplayRecord::MatchInputApplied { payload, .. } => {
+                if payload.len() > MAX_COMMAND_PAYLOAD_BYTES {
+                    return Err(ReplayError::PayloadTooLarge {
+                        maximum: MAX_COMMAND_PAYLOAD_BYTES,
+                        actual: payload.len(),
+                    });
+                }
+                simulation.apply_match_input(payload)?;
+            }
             ReplayRecord::PlayerRemoved { player_id, .. } => {
                 if sequences.remove(player_id).is_none()
                     || !simulation.try_remove_player(*player_id)?

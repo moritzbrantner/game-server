@@ -29,6 +29,11 @@ pub enum ReplayRecord {
         player_id: PlayerId,
         payload: Vec<u8>,
     },
+    /// Trusted server data for the whole match, recorded without a player.
+    MatchInputApplied {
+        tick: u64,
+        payload: Vec<u8>,
+    },
     PlayerRemoved {
         tick: u64,
         player_id: PlayerId,
@@ -49,6 +54,7 @@ impl ReplayRecord {
             Self::PlayerAdmitted { tick, .. }
             | Self::CommandApplied { tick, .. }
             | Self::HostInputApplied { tick, .. }
+            | Self::MatchInputApplied { tick, .. }
             | Self::PlayerRemoved { tick, .. }
             | Self::DigestCheckpoint { tick, .. } => *tick,
             Self::Checkpoint { snapshot } => snapshot.tick,
@@ -192,6 +198,11 @@ impl fmt::Debug for ReplayRecord {
                 .debug_struct("HostInputApplied")
                 .field("tick", tick)
                 .field("player_id", player_id)
+                .field("payload_bytes", &payload.len())
+                .finish(),
+            Self::MatchInputApplied { tick, payload } => f
+                .debug_struct("MatchInputApplied")
+                .field("tick", tick)
                 .field("payload_bytes", &payload.len())
                 .finish(),
             Self::PlayerAdmitted { tick, player_id } => f
