@@ -404,6 +404,7 @@ impl RecoveryImage {
                 }
                 ReplayRecord::CommandApplied { .. }
                 | ReplayRecord::HostInputApplied { .. }
+                | ReplayRecord::MatchInputApplied { .. }
                 | ReplayRecord::Checkpoint { .. }
                 | ReplayRecord::DigestCheckpoint { .. } => {}
             }

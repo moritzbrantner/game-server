@@ -6,11 +6,14 @@ use crate::protocol::{
 use crate::replay_baseline::{MAX_BASELINE_BODY_BYTES, ReplayBaseline};
 use crate::simulation::SimulationSnapshot;
 
-/// Newest replay format: version 5 adds an opt-in canonical recovery baseline.
+/// Newest replay format: version 6 adds match-level trusted inputs (kind 9).
 ///
 /// Encoding picks the oldest version that can carry a log, so datagram-only logs
 /// stay byte-identical to their version 1 (no digests) or version 2 encoding.
-pub const REPLAY_FORMAT_VERSION: u8 = 5;
+pub const REPLAY_FORMAT_VERSION: u8 = 6;
+const MATCH_INPUT_REPLAY_FORMAT_VERSION: u8 = 6;
+/// Version 5: an opt-in canonical recovery baseline.
+const BASELINE_REPLAY_FORMAT_VERSION: u8 = 5;
 const HOST_INPUT_REPLAY_FORMAT_VERSION: u8 = 4;
 pub(super) const LANE_REPLAY_FORMAT_VERSION: u8 = 3;
 pub(super) const DIGEST_REPLAY_FORMAT_VERSION: u8 = 2;
@@ -27,6 +30,9 @@ pub(super) const DIGEST_CHECKPOINT_KIND: u8 = 5;
 pub(super) const LANE_COMMAND_KIND: u8 = 6;
 const HOST_INPUT_KIND: u8 = 7;
 const BASELINE_KIND: u8 = 8;
+/// Version 6: trusted match-level input (payload length, bytes), no player.
+const MATCH_INPUT_KIND: u8 = 9;
+const MATCH_INPUT_FIXED_BODY_BYTES: usize = 4;
 const HOST_INPUT_FIXED_BODY_BYTES: usize = 4 + 4;
 pub(super) const RELIABLE_LANE_BYTE: u8 = 1;
 const DIGEST_BODY_BYTES: usize = 32;
@@ -60,8 +66,13 @@ pub(super) fn encode_records(records: &[ReplayRecord]) -> Result<Vec<u8>, Replay
         .iter()
         .any(|record| matches!(record, ReplayRecord::DigestCheckpoint { .. }));
     bytes.push(
-        if matches!(records.first(), Some(ReplayRecord::Baseline { .. })) {
-            REPLAY_FORMAT_VERSION
+        if records
+            .iter()
+            .any(|record| matches!(record, ReplayRecord::MatchInputApplied { .. }))
+        {
+            MATCH_INPUT_REPLAY_FORMAT_VERSION
+        } else if matches!(records.first(), Some(ReplayRecord::Baseline { .. })) {
+            BASELINE_REPLAY_FORMAT_VERSION
         } else if records
             .iter()
             .any(|record| matches!(record, ReplayRecord::HostInputApplied { .. }))
@@ -108,7 +119,8 @@ pub(super) fn decode_records(bytes: &[u8]) -> Result<Vec<ReplayRecord>, ReplayEr
         if (version < DIGEST_REPLAY_FORMAT_VERSION && kind == DIGEST_CHECKPOINT_KIND)
             || (version < LANE_REPLAY_FORMAT_VERSION && kind == LANE_COMMAND_KIND)
             || (version < HOST_INPUT_REPLAY_FORMAT_VERSION && kind == HOST_INPUT_KIND)
-            || (version < REPLAY_FORMAT_VERSION && kind == BASELINE_KIND)
+            || (version < BASELINE_REPLAY_FORMAT_VERSION && kind == BASELINE_KIND)
+            || (version < MATCH_INPUT_REPLAY_FORMAT_VERSION && kind == MATCH_INPUT_KIND)
         {
             return Err(ReplayError::UnknownRecordKind(kind));
         }
@@ -157,6 +169,15 @@ pub(super) fn record_body_len(record: &ReplayRecord) -> Result<usize, ReplayErro
                 });
             }
             Ok(HOST_INPUT_FIXED_BODY_BYTES + payload.len())
+        }
+        ReplayRecord::MatchInputApplied { payload, .. } => {
+            if payload.len() > MAX_COMMAND_PAYLOAD_BYTES {
+                return Err(ReplayError::PayloadTooLarge {
+                    maximum: MAX_COMMAND_PAYLOAD_BYTES,
+                    actual: payload.len(),
+                });
+            }
+            Ok(MATCH_INPUT_FIXED_BODY_BYTES + payload.len())
         }
 
         ReplayRecord::DigestCheckpoint { .. } => Ok(DIGEST_BODY_BYTES),
@@ -219,6 +240,7 @@ fn encode_record(record: &ReplayRecord, output: &mut Vec<u8>) -> Result<(), Repl
             ..
         } => LANE_COMMAND_KIND,
         ReplayRecord::HostInputApplied { .. } => HOST_INPUT_KIND,
+        ReplayRecord::MatchInputApplied { .. } => MATCH_INPUT_KIND,
         ReplayRecord::PlayerRemoved { .. } => REMOVAL_KIND,
         ReplayRecord::Checkpoint { .. } => CHECKPOINT_KIND,
         ReplayRecord::DigestCheckpoint { .. } => DIGEST_CHECKPOINT_KIND,
@@ -233,6 +255,10 @@ fn encode_record(record: &ReplayRecord, output: &mut Vec<u8>) -> Result<(), Repl
             player_id, payload, ..
         } => {
             output.extend_from_slice(&player_id.to_be_bytes());
+            output.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+            output.extend_from_slice(payload);
+        }
+        ReplayRecord::MatchInputApplied { payload, .. } => {
             output.extend_from_slice(&(payload.len() as u32).to_be_bytes());
             output.extend_from_slice(payload);
         }
@@ -374,6 +400,27 @@ fn decode_record(kind: u8, tick: u64, body: &[u8]) -> Result<ReplayRecord, Repla
                 tick,
                 player_id: u32::from_be_bytes(field(body, 0)?),
                 payload: body[HOST_INPUT_FIXED_BODY_BYTES..].to_vec(),
+            })
+        }
+        MATCH_INPUT_KIND => {
+            if body.len() < MATCH_INPUT_FIXED_BODY_BYTES {
+                return Err(ReplayError::InvalidRecordLength {
+                    kind,
+                    expected: MATCH_INPUT_FIXED_BODY_BYTES,
+                    actual: body.len(),
+                });
+            }
+            let payload_len = u32::from_be_bytes(field(body, 0)?) as usize;
+            if payload_len > MAX_COMMAND_PAYLOAD_BYTES {
+                return Err(ReplayError::PayloadTooLarge {
+                    maximum: MAX_COMMAND_PAYLOAD_BYTES,
+                    actual: payload_len,
+                });
+            }
+            require_body_length(kind, body, MATCH_INPUT_FIXED_BODY_BYTES + payload_len)?;
+            Ok(ReplayRecord::MatchInputApplied {
+                tick,
+                payload: body[MATCH_INPUT_FIXED_BODY_BYTES..].to_vec(),
             })
         }
         REMOVAL_KIND => {

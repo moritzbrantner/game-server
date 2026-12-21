@@ -509,6 +509,33 @@ impl<S: GameSimulation> MatchRuntime<S> {
         Ok(())
     }
 
+    /// Applies trusted match-level server data in order with commands, before the
+    /// next tick. Unlike [`MatchRuntime::submit_host_input`] it names no player,
+    /// so it works with nobody admitted. No client wire route calls this API.
+    /// Rejected inputs are not recorded.
+    pub fn submit_match_input(&mut self, payload: &[u8]) -> Result<(), RuntimeError> {
+        if self.frozen {
+            return Err(RuntimeError::Frozen);
+        }
+        if self.draining {
+            return Err(RuntimeError::Draining);
+        }
+        if payload.len() > MAX_COMMAND_PAYLOAD_BYTES {
+            return Err(RuntimeError::CommandPayloadTooLarge {
+                maximum: MAX_COMMAND_PAYLOAD_BYTES,
+                actual: payload.len(),
+            });
+        }
+        self.simulation.apply_match_input(payload)?;
+        if let Some(replay) = &mut self.replay {
+            replay.append(ReplayRecord::MatchInputApplied {
+                tick: self.simulation.current_tick(),
+                payload: payload.to_vec(),
+            });
+        }
+        Ok(())
+    }
+
     /// Submits a command on the datagram lane.
     pub fn submit_command(
         &mut self,

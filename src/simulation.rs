@@ -144,6 +144,15 @@ pub trait GameSimulation: Send + 'static {
         Err(SimulationError::new("host inputs are unsupported"))
     }
 
+    /// Applies trusted, replayable server data that belongs to the match rather
+    /// than to a player, such as the server's calendar day. It names no player
+    /// and no connection, so it also reaches a match nobody is connected to.
+    /// The rules of [`GameSimulation::apply_host_input`] apply: deterministic,
+    /// unchanged state on rejection, no external I/O inside the callback.
+    fn apply_match_input(&mut self, _payload: &[u8]) -> Result<(), SimulationError> {
+        Err(SimulationError::new("match inputs are unsupported"))
+    }
+
     fn advance_tick(&mut self) -> Result<(), SimulationError>;
 
     /// Players whose game-level admission (for example a character claim) did not
