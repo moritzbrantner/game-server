@@ -67,3 +67,28 @@ cargo test --locked --release --lib benchmark_runtime_attribution -- --ignored -
 This optional comparison alternates 1,024-tick batches of an identical 16-player demo simulation. Measurement is off in one runtime and records local and aggregate windows in the other. The reported medians cover adapter execution and canonical snapshot construction. They exclude live network I/O, persistence, and exporter work. The benchmark has no timing assertions.
 
 On an AMD Ryzen 7 5700X pinned to CPU 7, Linux and rustc 1.100.1, the release test measured 309.3 ns per tick with measurement off and 2,810.0 ns with local and aggregate windows enabled. The observed cost for this small simulation was about 2.5 µs per tick and includes Linux thread CPU clock reads. Shared host collectors can add contention at higher match counts. The policy revision for these checks was `d3f519264c4de4f086d19a1c704de47fba37c5a4`.
+
+## Client snapshot reassembly
+
+Build and run the transport-independent client measurement separately from the
+host baseline. Pin the timed invocation to an allowed core on Linux if possible.
+
+```sh
+cargo test --locked --release --no-default-features --lib --no-run
+taskset -c 7 cargo test --locked --release --no-default-features --lib measure_snapshot_reassembly -- --ignored --nocapture
+```
+
+One operation creates a receiver, accepts every 1,200-byte-budget datagram of
+one snapshot, verifies the frame and drops it. Encoding and the initial
+whole-frame correctness comparison are outside timing. The 4 KiB and 65,535-byte
+payloads each run in forward and reverse order. Each batch processes about
+8 MiB of payload. Five warmup batches precede 31 samples. Lower median and
+nearest-rank p95 nanoseconds per frame are better. Add payload sizes or delivery
+orders to the measurement matrix when introducing another workload.
+
+Timings are informational. The ordinary client tests check storage growth and
+allocation reuse on ordered delivery, and compare irregular fragment permutations
+to whole-frame decoding. The receiver tracks actual buffered chunk bytes.
+Its contiguous storage can reserve spare capacity up to the frame limit per
+pending tick. Out-of-order completion needs one additional frame buffer to
+restore wire order. Neither change alters the wire format or eviction policy.

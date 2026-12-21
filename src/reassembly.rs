@@ -6,6 +6,7 @@ use crate::protocol::{
 };
 use std::collections::BTreeMap;
 use std::fmt;
+use std::ops::Range;
 
 /// Incomplete snapshots kept at once; the oldest is evicted for a newer one.
 pub const SNAPSHOT_REASSEMBLY_MAX_PENDING: usize = 4;
@@ -50,17 +51,50 @@ pub struct SnapshotReassemblyStats {
 }
 
 struct PendingSnapshot {
-    chunks: Vec<Option<Vec<u8>>>,
+    // Append in arrival order. Empty ranges are vacant because the wire
+    // decoder rejects empty chunks. Offsets survive storage growth.
+    chunks: Vec<Range<usize>>,
     received: usize,
-    bytes: usize,
+    storage: Vec<u8>,
+    ordered: bool,
     /// Value of the reassembler's datagram count when a fragment was last stored.
     last_stored_at: u64,
 }
+impl PendingSnapshot {
+    fn store(&mut self, index: usize, chunk: &[u8], now: u64) {
+        let start = self.storage.len();
+        let end = start + chunk.len();
+        if end > self.storage.capacity() {
+            // Grow with received bytes, never with an untrusted fragment count.
+            let capacity = end
+                .max(self.storage.capacity() * 2)
+                .min(MAX_SNAPSHOT_FRAME_BYTES);
+            self.storage.reserve_exact(capacity - start);
+        }
+        self.storage.extend_from_slice(chunk);
+        self.chunks[index] = start..end;
+        self.ordered &= index == self.received;
+        self.received += 1;
+        self.last_stored_at = now;
+    }
+
+    fn into_frame(self) -> Vec<u8> {
+        if self.ordered {
+            return self.storage;
+        }
+        let mut frame = Vec::with_capacity(self.storage.len());
+        for range in self.chunks {
+            frame.extend_from_slice(&self.storage[range]);
+        }
+        frame
+    }
+}
+
 impl fmt::Debug for PendingSnapshot {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("PendingSnapshot")
             .field("received", &self.received)
-            .field("bytes", &self.bytes)
+            .field("bytes", &self.storage.len())
             .field("last_stored_at", &self.last_stored_at)
             .finish_non_exhaustive()
     }
@@ -162,11 +196,11 @@ impl SnapshotReassembler {
             if pending.chunks.len() != count {
                 return Err(ProtocolError::InconsistentFragment { tick });
             }
-            if pending.chunks[index].is_some() {
+            if !pending.chunks[index].is_empty() {
                 self.stats.duplicate_fragments += 1;
                 return Ok(None);
             }
-            let frame_bytes = pending.bytes + chunk_len;
+            let frame_bytes = pending.storage.len() + chunk_len;
             if frame_bytes > MAX_SNAPSHOT_FRAME_BYTES {
                 // No valid snapshot frame is this large; the tick cannot complete.
                 self.remove_pending(tick);
@@ -192,15 +226,13 @@ impl SnapshotReassembler {
         }
 
         let pending = self.pending.entry(tick).or_insert_with(|| PendingSnapshot {
-            chunks: vec![None; count],
+            chunks: vec![0..0; count],
             received: 0,
-            bytes: 0,
+            storage: Vec::new(),
+            ordered: true,
             last_stored_at: 0,
         });
-        pending.chunks[index] = Some(fragment.chunk.to_vec());
-        pending.received += 1;
-        pending.bytes += chunk_len;
-        pending.last_stored_at = self.datagrams;
+        pending.store(index, fragment.chunk, self.datagrams);
         self.buffered_bytes += chunk_len;
         self.stats.buffered_fragments += 1;
         if pending.received < count {
@@ -210,11 +242,7 @@ impl SnapshotReassembler {
         let Some(complete) = self.remove_pending(tick) else {
             return Ok(None);
         };
-        let mut frame_bytes = Vec::with_capacity(complete.bytes);
-        for chunk in complete.chunks.into_iter().flatten() {
-            frame_bytes.extend_from_slice(&chunk);
-        }
-        let frame = decode_snapshot_owned(frame_bytes)?;
+        let frame = decode_snapshot_owned(complete.into_frame())?;
         if frame.tick != tick {
             return Err(ProtocolError::InconsistentFragment { tick });
         }
@@ -231,7 +259,7 @@ impl SnapshotReassembler {
         let same_tick = newer.remove(&frame.tick);
         let older = std::mem::replace(&mut self.pending, newer);
         for superseded in older.into_values().chain(same_tick) {
-            self.buffered_bytes -= superseded.bytes;
+            self.buffered_bytes -= superseded.storage.len();
             self.stats.superseded_snapshots += 1;
         }
         self.newest_tick = Some(frame.tick);
@@ -246,7 +274,7 @@ impl SnapshotReassembler {
         self.pending.retain(|_, pending| {
             let idle = now - pending.last_stored_at > SNAPSHOT_REASSEMBLY_MAX_IDLE_DATAGRAMS;
             if idle {
-                expired_bytes += pending.bytes;
+                expired_bytes += pending.storage.len();
                 expired += 1;
             }
             !idle
@@ -269,7 +297,7 @@ impl SnapshotReassembler {
 
     fn remove_pending(&mut self, tick: u64) -> Option<PendingSnapshot> {
         let removed = self.pending.remove(&tick)?;
-        self.buffered_bytes -= removed.bytes;
+        self.buffered_bytes -= removed.storage.len();
         Some(removed)
     }
 }
@@ -316,7 +344,7 @@ mod tests {
             reassembler
                 .pending
                 .values()
-                .map(|pending| pending.bytes)
+                .map(|pending| pending.storage.len())
                 .sum::<usize>()
         );
     }
@@ -336,6 +364,68 @@ mod tests {
         assert_eq!(reassembler.newest_tick(), Some(3));
         assert_eq!(reassembler.stats().whole_snapshots, 2);
         assert_eq!(reassembler.stats().stale_datagrams, 2);
+    }
+
+    #[test]
+    fn every_permutation_of_uneven_chunks_matches_whole_frame_decoding() {
+        let encoded = frame(17, 127);
+        let expected = decode_snapshot(&encoded).unwrap();
+        // Split inside the header as well as the payload. The wire format
+        // does not require the sender to use equal-sized chunks.
+        let cuts = [0, 1, 16, 51, encoded.len()];
+        let parts: Vec<_> = cuts
+            .windows(2)
+            .enumerate()
+            .map(|(i, pair)| raw_fragment(17, i as u8, 4, &encoded[pair[0]..pair[1]]))
+            .collect();
+        for a in 0..4 {
+            for b in 0..4 {
+                for c in 0..4 {
+                    if a == b || a == c || b == c {
+                        continue;
+                    }
+                    let mut client = SnapshotReassembler::new();
+                    for i in [a, b, a, c] {
+                        assert_eq!(client.accept(&parts[i]).unwrap(), None);
+                        assert_bounded(&client);
+                    }
+                    let last = 6 - a - b - c;
+                    assert_eq!(
+                        client.accept(&parts[last]).unwrap().as_ref(),
+                        Some(&expected)
+                    );
+                    assert_eq!(client.stats().duplicate_fragments, 1);
+                    assert_eq!(client.buffered_bytes(), 0);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn ordered_delivery_reuses_geometrically_grown_chunk_storage() {
+        for size in [4096, 65_535] {
+            let parts = fragments(42, size, 1200);
+            let mut client = SnapshotReassembler::new();
+            let mut capacity = 0;
+            let mut growths = 0;
+            for part in &parts[..parts.len() - 1] {
+                assert_eq!(client.accept(part).unwrap(), None);
+                let storage = &client.pending[&42].storage;
+                if storage.capacity() != capacity {
+                    growths += 1;
+                    capacity = storage.capacity();
+                }
+                assert!(capacity <= MAX_SNAPSHOT_FRAME_BYTES);
+                assert_bounded(&client);
+            }
+            assert!(growths <= 1 + parts.len().next_power_of_two().ilog2());
+            let storage = &client.pending[&42].storage;
+            assert!(storage.capacity() >= frame(42, size).len());
+            let allocation = storage.as_ptr();
+            let frame = client.accept(parts.last().unwrap()).unwrap().unwrap();
+            assert_eq!(frame.payload.as_ptr(), allocation);
+            assert_eq!(frame.payload.len(), size);
+        }
     }
 
     #[test]
@@ -771,5 +861,60 @@ mod tests {
         }
         assert!(delivered > 0);
         assert_eq!(reassembler.stats().reassembled_snapshots, delivered);
+    }
+}
+
+#[cfg(test)]
+mod measurements {
+    use super::*;
+    use crate::protocol::{encode_snapshot, encode_snapshot_fragments, snapshot_hash};
+    use std::{hint::black_box, time::Instant};
+
+    #[test]
+    #[ignore = "informational release measurement, see benchmarks/README.md"]
+    fn measure_snapshot_reassembly() {
+        for size in [4096, 65_535] {
+            let payload = vec![42; size];
+            let snapshot = SnapshotFrame {
+                tick: 1,
+                state_hash: snapshot_hash(1, &payload),
+                payload,
+            };
+            let encoded = encode_snapshot(&snapshot).unwrap();
+            let mut fragments = encode_snapshot_fragments(&encoded, 1200).unwrap();
+            for order in ["ordered", "reverse"] {
+                if order == "reverse" {
+                    fragments.reverse();
+                }
+                let run = || {
+                    let mut client = SnapshotReassembler::new();
+                    fragments
+                        .iter()
+                        .fold(None, |_, datagram| {
+                            client.accept(black_box(datagram)).unwrap()
+                        })
+                        .unwrap()
+                };
+                assert_eq!(run(), snapshot);
+                let iterations = 8 * 1024 * 1024 / size;
+                let mut samples = Vec::new();
+                for batch in 0..36 {
+                    let start = Instant::now();
+                    for _ in 0..iterations {
+                        black_box(run());
+                    }
+                    if batch >= 5 {
+                        samples.push(start.elapsed().as_nanos() / iterations as u128);
+                    }
+                }
+                samples.sort_unstable();
+                println!(
+                    "payload={size} order={order} fragments={} median_ns={} p95_ns={}",
+                    fragments.len(),
+                    samples[15],
+                    samples[29]
+                );
+            }
+        }
     }
 }

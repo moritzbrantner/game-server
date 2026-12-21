@@ -390,6 +390,43 @@ impl<S: GameSimulation> LiveMatchHost<S> {
         self.remove_hosted(id, &hosted).await;
         Ok(())
     }
+    /// Conditional retirement for idle expiry: checks occupied player slots (reconnectable
+    /// sessions included) and fences admission in one transition under the runtime lock.
+    /// If an admission already holds a slot, returns `MatchOccupied` and leaves the match
+    /// untouched; otherwise later admissions and reconnects are refused before any lease.
+    /// `UnknownMatch` means the match is confirmed absent (never placed, or already retired).
+    pub async fn retire_if_unoccupied(&self, id: &MatchId) -> Result<(), LiveHostError> {
+        let host = self.clone();
+        let id = id.clone();
+        tokio::spawn(async move { host.retire_if_unoccupied_inner(&id).await })
+            .await
+            .map_err(|_| LiveHostError::LifecycleFailed)?
+    }
+    async fn retire_if_unoccupied_inner(&self, id: &MatchId) -> Result<(), LiveHostError> {
+        let gate = self.inner.gate.read().await;
+        if *gate {
+            return Err(LiveHostError::Draining);
+        }
+        if !self.inner.serving.load(Ordering::Acquire) {
+            return Err(LiveHostError::NotServing);
+        }
+        let hosted = self.get(id).ok_or(LiveHostError::UnknownMatch)?;
+        let _lifecycle = hosted.lifecycle.lock().await;
+        if hosted.retired.load(Ordering::Acquire) {
+            return Err(LiveHostError::UnknownMatch);
+        }
+        {
+            let mut runtime = hosted.runtime.lock().await;
+            if runtime.slot_count() != 0 {
+                return Err(LiveHostError::MatchOccupied);
+            }
+            // Admission and reconnect check `frozen` under this same lock.
+            runtime.freeze_for_recovery();
+            hosted.retired.store(true, Ordering::Release);
+        }
+        self.remove_hosted(id, &hosted).await;
+        Ok(())
+    }
     async fn remove_hosted(&self, id: &MatchId, hosted: &Arc<HostedMatch<S>>) {
         hosted.retired.store(true, Ordering::Release);
         hosted.runtime.lock().await.freeze_for_recovery();
@@ -544,7 +581,7 @@ fn start_tick<S: GameSimulation>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{DEFAULT_RECONNECT_GRACE_TICKS, DemoSimulation};
+    use crate::{DEFAULT_RECONNECT_GRACE_TICKS, DemoSimulation, ReconnectToken};
 
     fn id(value: &str) -> MatchId {
         MatchId::new(value).unwrap()
@@ -693,6 +730,128 @@ mod tests {
             let _alpha = alpha.runtime.lock().await;
             let _beta = beta.runtime.try_lock().unwrap();
         }
+        host.stop().await;
+    }
+    async fn retirement_waiting_on_runtime(
+        host: &LiveMatchHost<DemoSimulation>,
+        hosted: &Arc<HostedMatch<DemoSimulation>>,
+    ) -> tokio::task::JoinHandle<Result<(), LiveHostError>> {
+        let retiring = {
+            let host = host.clone();
+            tokio::spawn(async move { host.retire_if_unoccupied(&id("alpha")).await })
+        };
+        // Holding the lifecycle lock, retirement's next await is the runtime lock the caller holds.
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while hosted.lifecycle.try_lock().is_ok() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        retiring
+    }
+    #[tokio::test]
+    async fn conditional_retirement_declines_when_admission_wins() {
+        let host = live(1).await;
+        host.place(id("alpha"), runtime()).await.unwrap();
+        let hosted = host.get(&id("alpha")).unwrap();
+        let mut guard = hosted.runtime.lock().await;
+        let retiring = retirement_waiting_on_runtime(&host, &hosted).await;
+        let lease = guard.admit(ReconnectToken([1; 16])).unwrap();
+        drop(guard);
+        assert_eq!(retiring.await.unwrap(), Err(LiveHostError::MatchOccupied));
+        let kept = host
+            .get(&id("alpha"))
+            .expect("the admitted match keeps running");
+        assert!(Arc::ptr_eq(&kept, &hosted));
+        let tick = {
+            let runtime = hosted.runtime.lock().await;
+            assert!(!runtime.is_frozen() && !runtime.is_draining());
+            runtime
+                .validate_connection(lease.player_id, lease.connection_epoch)
+                .unwrap();
+            runtime.current_tick()
+        };
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while hosted.runtime.lock().await.current_tick() == tick {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the match keeps ticking for the admitted player");
+        // A disconnected but reconnectable session still occupies its slot.
+        hosted
+            .runtime
+            .lock()
+            .await
+            .disconnect(lease.player_id, lease.connection_epoch);
+        assert_eq!(
+            host.retire_if_unoccupied(&id("alpha")).await,
+            Err(LiveHostError::MatchOccupied)
+        );
+        host.stop().await;
+    }
+    #[tokio::test]
+    async fn conditional_retirement_fences_admission_when_expiry_wins() {
+        let host = live(1).await;
+        host.place(id("alpha"), runtime()).await.unwrap();
+        let hosted = host.get(&id("alpha")).unwrap();
+        let guard = hosted.runtime.lock().await;
+        let retiring = retirement_waiting_on_runtime(&host, &hosted).await;
+        // Queued behind retirement on the fair runtime lock.
+        let admitting = {
+            let hosted = Arc::clone(&hosted);
+            tokio::spawn(async move {
+                let mut runtime = hosted.runtime.lock().await;
+                (runtime.admit(ReconnectToken([1; 16])), runtime.slot_count())
+            })
+        };
+        drop(guard);
+        assert_eq!(retiring.await.unwrap(), Ok(()));
+        let (admission, slots) = admitting.await.unwrap();
+        assert_eq!(admission, Err(RuntimeError::Frozen), "no lease is granted");
+        assert_eq!(slots, 0);
+        assert!(host.get(&id("alpha")).is_none());
+        assert!(host.statuses().await.is_empty());
+        assert_eq!(
+            host.retire_if_unoccupied(&id("alpha")).await,
+            Err(LiveHostError::UnknownMatch),
+            "confirmed absence"
+        );
+        host.place(id("alpha"), runtime()).await.unwrap();
+        host.stop().await;
+    }
+    #[tokio::test]
+    async fn unsuccessful_conditional_retirement_leaves_the_match_in_place() {
+        let idle = LiveMatchHost::<DemoSimulation>::new(MatchHost::new(1).unwrap());
+        assert_eq!(
+            idle.retire_if_unoccupied(&id("alpha")).await,
+            Err(LiveHostError::NotServing)
+        );
+        let host = live(1).await;
+        host.place(id("alpha"), runtime()).await.unwrap();
+        host.begin_drain().await;
+        assert_eq!(
+            host.retire_if_unoccupied(&id("alpha")).await,
+            Err(LiveHostError::Draining)
+        );
+        assert_eq!(host.statuses().await.len(), 1);
+        host.stop().await;
+    }
+    #[tokio::test]
+    async fn administrative_retirement_stays_unconditional() {
+        let host = live(1).await;
+        host.place(id("alpha"), runtime()).await.unwrap();
+        let hosted = host.get(&id("alpha")).unwrap();
+        hosted
+            .runtime
+            .lock()
+            .await
+            .admit(ReconnectToken([1; 16]))
+            .unwrap();
+        host.retire(&id("alpha")).await.unwrap();
+        assert!(host.get(&id("alpha")).is_none());
+        assert!(hosted.runtime.lock().await.is_frozen());
         host.stop().await;
     }
 }
