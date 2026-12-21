@@ -68,6 +68,25 @@ This optional comparison alternates 1,024-tick batches of an identical 16-player
 
 On an AMD Ryzen 7 5700X pinned to CPU 7, Linux and rustc 1.100.1, the release test measured 309.3 ns per tick with measurement off and 2,810.0 ns with local and aggregate windows enabled. The observed cost for this small simulation was about 2.5 µs per tick and includes Linux thread CPU clock reads. Shared host collectors can add contention at higher match counts. The policy revision for these checks was `d3f519264c4de4f086d19a1c704de47fba37c5a4`.
 
+## Persistence and per-player snapshot attribution
+
+Two opt-in measurements in `src/scaling_benchmarks.rs` attribute costs the gated receipt does not cover. They live outside `src/benchmarks.rs`, so the receipt harness digest and the checked-in baselines are unaffected. They assert correctness, never timings, and print one `median_ns` line per phase.
+
+```sh
+mkdir -p target/benchmarks
+cargo test --locked --release --lib --no-run
+# Baseline (for example on main), then the candidate on the same machine and CPU:
+taskset -c 7 cargo test --locked --release --lib scaling_benchmarks:: -- --ignored --nocapture --test-threads=1 | grep median_ns > target/benchmarks/scaling-baseline.txt
+taskset -c 7 cargo test --locked --release --lib scaling_benchmarks:: -- --ignored --nocapture --test-threads=1 | grep median_ns > target/benchmarks/scaling-candidate.txt
+diff -y --width=200 target/benchmarks/scaling-baseline.txt target/benchmarks/scaling-candidate.txt
+```
+
+`benchmark_persisted_tick_attribution` runs a shared-scope match with 16 players and one 32-byte command per player per tick, beside an identical match without replay capture. Each batch mirrors `live_host::durable::Pipeline::start_commit` and `finish` with serial commits: checkpoint capture (which encodes the image once to size it), replay suffix clone, after-commit publication encoding, and rebase. Snapshot clone, checkpoint encode, the consumer's journal encode and one FNV rehash of the canonical payload are timed again on their own. Canonical payloads are 1 KiB, 64 KiB (the largest shared wire frame) and 1 MiB (checkpoint only, so no publication); batches hold 1 tick or 20 ticks (the default one-second window at 20 Hz). Values are per tick. The live ticks of both matches are compared and the rebased replay must restore the exact final state.
+
+`benchmark_player_scoped_snapshot_scaling` compares, per tick, shared delivery (one canonical encode, then a borrowed frame per connection) with player-scoped delivery (`snapshot_for_connection` projecting and encoding per player) for 1 KiB, 16 KiB and 64 KiB payloads and 4, 16 and 64 players. The per-player split covers the game's projection, which hashes and copies its payload in `SimulationSnapshot::new`, and the encode, together with its verification rehash and frame copy timed separately. `identical_player_projections_encode_to_the_shared_frame`, an ordinary test, checks that identical projections encode to exactly the shared frame bytes and distinct ones decode to their own payloads. Any memoized or shared player encoding would depend on that equivalence.
+
+Phases are timed individually with `Instant`, so sub-microsecond phases include clock overhead. The game's projection and snapshot work is synthetic, and live network I/O, locking and the committer are excluded.
+
 ## Client snapshot reassembly
 
 Build and run the transport-independent client measurement separately from the
