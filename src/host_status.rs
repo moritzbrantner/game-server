@@ -10,7 +10,6 @@ use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper::{Method, Request, Response, StatusCode, header};
 use hyper_util::rt::{TokioIo, TokioTimer};
-use std::convert::Infallible;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -316,7 +315,7 @@ async fn serve_status_listener<S: GameSimulation>(
                 let service = service_fn(move |request| {
                     let state = Arc::clone(&state);
                     let host = host.clone();
-                    async move { Ok::<_, Infallible>(respond(&request, &state, &host).await) }
+                    async move { respond(&request, &state, &host).await }
                 });
                 let connection = http.serve_connection(TokioIo::new(stream), service);
                 requests.spawn(async move {
@@ -334,7 +333,7 @@ async fn respond<S: GameSimulation>(
     request: &Request<Incoming>,
     state: &StatusState,
     host: &LiveMatchHost<S>,
-) -> Response<String> {
+) -> Result<Response<String>, hyper::http::Error> {
     let response = if request_head_bytes(request) > MAX_REQUEST_HEADER_BYTES {
         HttpResponse {
             status: StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE,
@@ -354,9 +353,7 @@ async fn respond<S: GameSimulation>(
     for (name, value) in response.extra_headers {
         builder = builder.header(*name, *value);
     }
-    builder
-        .body(response.body)
-        .expect("status responses carry only static, valid headers")
+    builder.body(response.body)
 }
 
 /// The request line and header block as sent. hyper's read buffer cannot be smaller
