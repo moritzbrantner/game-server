@@ -97,6 +97,8 @@ pub struct MatchRuntime<S> {
     reconnect_grace_ticks: u64,
     draining: bool,
     frozen: bool,
+    /// Connections that ended while frozen; their slots enter grace on resume.
+    frozen_disconnects: Vec<(PlayerId, u32)>,
     persistence_unresolved: bool,
 }
 
@@ -133,6 +135,7 @@ impl<S: GameSimulation> MatchRuntime<S> {
             reconnect_grace_ticks: image.reconnect_grace_ticks,
             draining: false,
             frozen: false,
+            frozen_disconnects: Vec::new(),
             persistence_unresolved: false,
         })
     }
@@ -148,6 +151,7 @@ impl<S: GameSimulation> MatchRuntime<S> {
             reconnect_grace_ticks,
             draining: false,
             frozen: false,
+            frozen_disconnects: Vec::new(),
             persistence_unresolved: false,
         }
     }
@@ -222,6 +226,9 @@ impl<S: GameSimulation> MatchRuntime<S> {
         }
         self.frozen = false;
         self.draining = false;
+        for (player_id, connection_epoch) in std::mem::take(&mut self.frozen_disconnects) {
+            self.disconnect(player_id, connection_epoch);
+        }
     }
 
     /// Captures an immutable canonical baseline and starts a new replay suffix.
@@ -421,8 +428,14 @@ impl<S: GameSimulation> MatchRuntime<S> {
         Ok(lease)
     }
 
+    /// Ends the connection and starts its reconnect grace. A frozen runtime
+    /// stays unchanged and returns `false`; the disconnect then takes effect if
+    /// [`MatchRuntime::resume_after_failed_recovery`] resumes the match.
     pub fn disconnect(&mut self, player_id: PlayerId, connection_epoch: u32) -> bool {
         if self.frozen {
+            if self.sessions.owns_connection(player_id, connection_epoch) {
+                self.frozen_disconnects.push((player_id, connection_epoch));
+            }
             return false;
         }
         let current_tick = self.current_tick();
@@ -712,6 +725,32 @@ mod tests {
                 1
             );
         }
+    }
+
+    #[test]
+    fn connection_lost_while_frozen_is_reconnectable_after_failed_recovery() {
+        let mut runtime = MatchRuntime::new_with_replay_capture(FakeSimulation::default(), 2);
+        let first = runtime.admit(ReconnectToken([1; 16])).unwrap();
+        let second = runtime.admit(ReconnectToken([2; 16])).unwrap();
+        runtime.freeze_for_recovery();
+        let frozen = runtime.recovery_image().unwrap();
+        for lease in [first, second] {
+            assert!(!runtime.disconnect(lease.player_id, lease.connection_epoch));
+        }
+        assert_eq!(runtime.recovery_image().unwrap(), frozen);
+
+        runtime.resume_after_failed_recovery();
+
+        assert_eq!(runtime.active_count(), 0);
+        let resumed = runtime
+            .reconnect(first.reconnect_token, ReconnectToken([3; 16]))
+            .unwrap();
+        assert_eq!(resumed.player_id, first.player_id);
+        for _ in 0..4 {
+            runtime.advance_tick().unwrap();
+        }
+        assert_eq!(runtime.slot_count(), 1, "the abandoned slot must expire");
+        assert_eq!(runtime.active_count(), 1);
     }
 
     #[derive(Clone, Debug, Default)]
