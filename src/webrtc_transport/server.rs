@@ -18,6 +18,11 @@ use tokio::sync::{Mutex, Semaphore, broadcast};
 use tokio::task::JoinSet;
 use tokio::time::timeout;
 
+/// Reliable commands one peer may have in the lane interpreter before their acks
+/// are taken out. All their acks fit the interpreter's pipe, so it never blocks
+/// on an ack while the peer loop blocks on handing it a command.
+const MAX_UNACKNOWLEDGED_LANE_COMMANDS: usize = 64;
+
 /// Native bind address and diagnostic ICE policy. Normal hosts use direct-first ICE.
 #[derive(Clone, Debug)]
 pub struct WebRtcHostConfig {
@@ -489,6 +494,7 @@ async fn established<S: GameSimulation>(
     ));
     let (mut lane_recv, mut lane_send) = tokio::io::split(lane_local);
     let mut lane_header = false;
+    let mut unacknowledged = 0;
     let mut acks = [0_u8; crate::RELIABLE_COMMAND_ACK_BYTES];
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let mut controls = JoinSet::new();
@@ -515,7 +521,7 @@ async fn established<S: GameSimulation>(
                     Err(_)=>return Err(WebRtcError("authoritative command refused")),
                 }
             },
-            frame = peer::receive(&channels.commands,crate::MAX_COMMAND_PAYLOAD_BYTES+crate::COMMAND_HEADER_BYTES) => {
+            frame = peer::receive(&channels.commands,crate::MAX_COMMAND_PAYLOAD_BYTES+crate::COMMAND_HEADER_BYTES), if unacknowledged < MAX_UNACKNOWLEDGED_LANE_COMMANDS => {
                 let frame = frame?;
                 if !authorize() {return Err(WebRtcError("game admission revoked"));}
                 if !lane_header {
@@ -526,10 +532,12 @@ async fn established<S: GameSimulation>(
                 } else {
                     crate::decode_command(&frame).map_err(|_| WebRtcError("invalid reliable command"))?;
                     lane_send.write_all(&frame).await.map_err(|_| WebRtcError("command lane closed"))?;
+                    unacknowledged += 1;
                 }
             },
             ack = lane_recv.read_exact(&mut acks) => {
                 ack.map_err(|_| WebRtcError("command lane closed"))?;
+                unacknowledged -= 1;
                 peer::send(&channels.commands,&acks).await?;
             },
             frame = peer::receive(&channels.session,peer::RELIABLE_LIMIT) => {
@@ -729,6 +737,104 @@ mod tests {
         })
         .await
         .expect("bounded content saturation probe");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn queued_reliable_commands_are_all_acknowledged_without_stalling_the_peer() {
+        const COMMANDS: usize = 6_000;
+        timeout(Duration::from_secs(30), async {
+            let mut client = Peer::new(Vec::new(), false, "127.0.0.1").await.unwrap();
+            let client_channels = client.create_channels().await.unwrap();
+            let offer = client.local_description(true).await.unwrap();
+            let mut server = Peer::new(Vec::new(), false, "127.0.0.1").await.unwrap();
+            server.pc.set_remote_description(offer).await.unwrap();
+            let server_channels = server.create_channels().await.unwrap();
+            let answer = server.local_description(false).await.unwrap();
+            client.pc.set_remote_description(answer).await.unwrap();
+
+            let runtime = Arc::new(Mutex::new(MatchRuntime::new(
+                crate::checkpoint_tests::CounterSimulation::default(),
+                400,
+            )));
+            let (snapshots, _) = broadcast::channel(1);
+            let (shutdown, _) = broadcast::channel(1);
+            let state = ConnectionState {
+                runtime: Arc::clone(&runtime),
+                measurements: None,
+                control: Arc::new(crate::RejectControlService),
+                control_handlers: Arc::new(Semaphore::new(1)),
+                snapshots,
+                shutdown: shutdown.clone(),
+                admission_gate: None,
+            };
+            let mut tasks = JoinSet::new();
+            tasks.spawn(serve_peer(
+                server,
+                server_channels,
+                [42; 32],
+                state,
+                None,
+                || true,
+            ));
+            peer::opened(&client_channels.session).await.unwrap();
+            peer::opened(&client_channels.commands).await.unwrap();
+            peer::receive(&client_channels.session, 5).await.unwrap();
+            peer::send(&client_channels.session, &[42; 32])
+                .await
+                .unwrap();
+            peer::receive(&client_channels.session, crate::WELCOME_BYTES)
+                .await
+                .unwrap();
+            peer::send(
+                &client_channels.commands,
+                &crate::encode_command_lane_header(),
+            )
+            .await
+            .unwrap();
+            let command = crate::encode_command(1, &[3]).unwrap();
+            peer::send(&client_channels.commands, &command)
+                .await
+                .unwrap();
+            peer::receive(&client_channels.commands, crate::RELIABLE_COMMAND_ACK_BYTES)
+                .await
+                .unwrap();
+
+            // A busy runtime lets commands queue up; the repeats are then duplicates.
+            let busy = runtime.lock().await;
+            let duplicate = crate::encode_command(1, &[]).unwrap();
+            let commands = Arc::clone(&client_channels.commands);
+            let mut sending = JoinSet::new();
+            sending.spawn(async move {
+                for _ in 0..COMMANDS {
+                    peer::send(&commands, &duplicate).await.unwrap();
+                }
+            });
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            drop(busy);
+            for received in 0..COMMANDS {
+                let ack = timeout(
+                    Duration::from_secs(5),
+                    peer::receive(&client_channels.commands, crate::RELIABLE_COMMAND_ACK_BYTES),
+                )
+                .await
+                .unwrap_or_else(|_| panic!("the peer stalled after {received} acks"))
+                .unwrap();
+                assert_eq!(
+                    crate::decode_reliable_command_ack(&ack).unwrap(),
+                    crate::ReliableCommandAck {
+                        sequence: 1,
+                        outcome: crate::ReliableCommandOutcome::Duplicate,
+                    }
+                );
+            }
+            sending.join_next().await.unwrap().unwrap();
+            shutdown.send(()).unwrap();
+            tasks.join_next().await.unwrap().unwrap().unwrap();
+            assert_eq!(runtime.lock().await.active_count(), 0);
+            client.pc.close().await.unwrap();
+        })
+        .await
+        .expect("bounded reliable command burst");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
