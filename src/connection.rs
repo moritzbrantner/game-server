@@ -292,6 +292,8 @@ pub(crate) fn rollback_failed_welcome<S: GameSimulation>(
     lease: SessionLease,
 ) -> Result<(), String> {
     if runtime.is_frozen() {
+        // The slot enters grace if the frozen runtime resumes.
+        runtime.disconnect(lease.player_id, lease.connection_epoch);
         return Err("runtime froze before welcome rollback".to_owned());
     }
 
