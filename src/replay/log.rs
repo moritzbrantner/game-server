@@ -106,6 +106,20 @@ impl ReplayLog {
         Ok(())
     }
 
+    /// Size of [`ReplayLog::encode`]'s output, with the same record checks but
+    /// without building it.
+    pub(crate) fn encoded_len(&self) -> Result<usize, ReplayError> {
+        if self
+            .records
+            .iter()
+            .skip(1)
+            .any(|record| matches!(record, ReplayRecord::Baseline { .. }))
+        {
+            return Err(ReplayError::InvalidBaseline("baseline must be first"));
+        }
+        self.suffix_bytes(0)
+    }
+
     /// Encoded size of `suffix(from, _)`'s journal segment, header included.
     pub(crate) fn suffix_bytes(&self, from: usize) -> Result<usize, ReplayError> {
         let records = self

@@ -115,7 +115,7 @@ impl<S: GameSimulation> MatchRuntime<S> {
         simulation: S,
         image: RecoveryImage,
     ) -> Result<Self, RuntimeRecoveryError> {
-        let _ = image.encode()?;
+        image.encoded_len()?;
         let max_players = simulation.max_players();
         let simulation = image.restore_simulation(simulation)?;
         let sessions = SessionRegistry::restore(
@@ -242,9 +242,9 @@ impl<S: GameSimulation> MatchRuntime<S> {
         Ok(image)
     }
 
-    /// Captures a canonical checkpoint image and validates it with its one
-    /// encode, returning the encoded size alongside so callers never encode
-    /// again just to measure it.
+    /// Captures and validates a canonical checkpoint image and returns its
+    /// encoded size alongside, without encoding it: this runs under the runtime
+    /// lock, and the consumer encodes the image where it stores it.
     pub(crate) fn checkpoint_image(
         &self,
         snapshot: SimulationSnapshot,
@@ -272,21 +272,22 @@ impl<S: GameSimulation> MatchRuntime<S> {
                 }
             })
             .collect();
+        let current_tick = snapshot.tick;
         let mut replay = ReplayLog::default();
         replay.append(ReplayRecord::Baseline {
             baseline: crate::ReplayBaseline {
-                snapshot: snapshot.clone(),
+                snapshot,
                 highest_player_id: sessions.next_player_id - 1,
                 players,
             },
         });
         let image = RecoveryImage {
-            current_tick: snapshot.tick,
+            current_tick,
             reconnect_grace_ticks: self.reconnect_grace_ticks,
             replay,
             sessions,
         };
-        let encoded_bytes = image.encode()?.len();
+        let encoded_bytes = image.encoded_len()?;
         Ok((image, encoded_bytes))
     }
 
@@ -369,7 +370,7 @@ impl<S: GameSimulation> MatchRuntime<S> {
             replay,
             sessions: self.sessions.recovery_snapshot(snapshot.tick),
         };
-        let _ = image.encode()?;
+        image.encoded_len()?;
         Ok(image)
     }
 

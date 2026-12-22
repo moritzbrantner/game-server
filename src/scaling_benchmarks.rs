@@ -138,7 +138,7 @@ fn report(benchmark: &str, case: &str, phases: BTreeMap<&str, Vec<f64>>) {
 
 /// Mirrors `live_host::durable::Pipeline::start_commit` and `finish` for one
 /// shared-scope match with serial commits: per batch the checkpoint image is
-/// captured and encoded once to size it, the replay suffix is cloned, the
+/// captured, validated and sized, the replay suffix is cloned, the
 /// after-commit publication is encoded, and the committed prefix is rebased.
 /// The consumer's journal/checkpoint encode is timed separately, as is the
 /// FNV rehash inside every encode. All results are nanoseconds per tick.

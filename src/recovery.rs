@@ -135,21 +135,8 @@ impl RecoveryImage {
     pub fn encode(&self) -> Result<Vec<u8>, RecoveryError> {
         self.validate_structure()?;
         let replay = self.replay.encode()?;
-        let encoded_replay_len =
-            u32::try_from(replay.len()).map_err(|_| RecoveryError::ReplayTooLarge(replay.len()))?;
-        let encoded_session_count = u16::try_from(self.sessions.sessions.len())
-            .map_err(|_| RecoveryError::SessionCountTooLarge(self.sessions.sessions.len()))?;
-        let expected_size = HEADER_BYTES
-            .checked_add(
-                SESSION_BYTES
-                    .checked_mul(self.sessions.sessions.len())
-                    .ok_or(RecoveryError::ImageTooLarge(usize::MAX))?,
-            )
-            .and_then(|size| size.checked_add(replay.len()))
-            .ok_or(RecoveryError::ImageTooLarge(usize::MAX))?;
-        if expected_size > MAX_RECOVERY_IMAGE_BYTES {
-            return Err(RecoveryError::ImageTooLarge(expected_size));
-        }
+        let (encoded_replay_len, encoded_session_count, expected_size) =
+            self.encoded_layout(replay.len())?;
 
         let mut bytes = Vec::with_capacity(expected_size);
         bytes.extend_from_slice(RECOVERY_MAGIC);
@@ -167,6 +154,35 @@ impl RecoveryImage {
         }
         bytes.extend_from_slice(&replay);
         Ok(bytes)
+    }
+
+    /// Size of [`RecoveryImage::encode`]'s output, with the same validation but
+    /// without building it.
+    pub(crate) fn encoded_len(&self) -> Result<usize, RecoveryError> {
+        self.validate_structure()?;
+        let (_, _, size) = self.encoded_layout(self.replay.encoded_len()?)?;
+        Ok(size)
+    }
+
+    /// The bounded wire fields for the replay length and session count, and the
+    /// bounded size of the whole image.
+    fn encoded_layout(&self, replay_len: usize) -> Result<(u32, u16, usize), RecoveryError> {
+        let encoded_replay_len =
+            u32::try_from(replay_len).map_err(|_| RecoveryError::ReplayTooLarge(replay_len))?;
+        let encoded_session_count = u16::try_from(self.sessions.sessions.len())
+            .map_err(|_| RecoveryError::SessionCountTooLarge(self.sessions.sessions.len()))?;
+        let size = HEADER_BYTES
+            .checked_add(
+                SESSION_BYTES
+                    .checked_mul(self.sessions.sessions.len())
+                    .ok_or(RecoveryError::ImageTooLarge(usize::MAX))?,
+            )
+            .and_then(|size| size.checked_add(replay_len))
+            .ok_or(RecoveryError::ImageTooLarge(usize::MAX))?;
+        if size > MAX_RECOVERY_IMAGE_BYTES {
+            return Err(RecoveryError::ImageTooLarge(size));
+        }
+        Ok((encoded_replay_len, encoded_session_count, size))
     }
 
     pub fn decode(bytes: &[u8]) -> Result<Self, RecoveryError> {

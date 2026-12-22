@@ -110,6 +110,54 @@ impl GameSimulation for CounterSimulation {
 }
 
 #[test]
+fn image_size_and_validation_match_the_encoded_image() {
+    let mut runtime = MatchRuntime::new_with_replay_capture(CounterSimulation::default(), 30);
+    let lease = runtime.admit(ReconnectToken([1; 16])).unwrap();
+    for (sequence, lane) in [CommandLane::Datagram, CommandLane::Reliable]
+        .into_iter()
+        .enumerate()
+    {
+        runtime
+            .submit_lane_command(
+                lease.player_id,
+                lease.connection_epoch,
+                lane,
+                sequence as u32 + 1,
+                &[3],
+            )
+            .unwrap();
+    }
+    runtime.submit_host_input(lease.player_id, &[4]).unwrap();
+    let snapshot = runtime.advance_tick().unwrap();
+    let (checkpoint, bytes) = runtime.checkpoint_image(snapshot).unwrap();
+    assert_eq!(bytes, checkpoint.encode().unwrap().len());
+    runtime.freeze_for_recovery();
+    let history = runtime.recovery_image().unwrap();
+    assert_eq!(
+        history.encoded_len().unwrap(),
+        history.encode().unwrap().len()
+    );
+
+    let mut misplaced = history.clone();
+    misplaced
+        .replay
+        .append(checkpoint.replay.records()[0].clone());
+    let ReplayRecord::Baseline { mut baseline } = checkpoint.replay.records()[0].clone() else {
+        panic!("a checkpoint image holds one baseline");
+    };
+    baseline.snapshot.state_hash ^= 1;
+    let mut wrong_hash = checkpoint;
+    wrong_hash.replay = ReplayLog::default();
+    wrong_hash
+        .replay
+        .append(ReplayRecord::Baseline { baseline });
+    for invalid in [wrong_hash, misplaced] {
+        let error = invalid.encoded_len().unwrap_err();
+        assert_eq!(error, invalid.encode().unwrap_err());
+    }
+}
+
+#[test]
 fn checkpoint_restores_only_its_suffix_with_sessions_lanes_and_trusted_inputs() {
     let mut runtime = MatchRuntime::new_with_replay_capture(CounterSimulation::default(), 30);
     let retired = runtime.admit(ReconnectToken([1; 16])).unwrap();
