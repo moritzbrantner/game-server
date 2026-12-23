@@ -6,7 +6,7 @@
 - Do not add a second gameplay, physics, or transport authority.
 
 ## Conventions and context
-- Read this file and applicable nested agent instructions before editing. Apply installed `conventions.json`, `conventions.lock.json`, and `.conventions/` when present; use the current shared `coding-agent-conventions` source if not yet installed.
+- Read this file and applicable nested agent instructions before editing. Apply the shared conventions: `conventions.json` selects the modules; read the current rules in `coding-agent-conventions` (`coding-tooling conventions resolve` lists them; no copy is kept here).
 - Prefer `coding-tooling inspect --target <existing-path> --json` to locate task-specific context; missing or partial inspection does not waive repository rules.
 
 ## Validation
