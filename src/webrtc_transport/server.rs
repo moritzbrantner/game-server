@@ -203,7 +203,7 @@ impl<S: GameSimulation> WebRtcHost<S> {
         let _ticks = self
             .managed
             .is_none()
-            .then(|| crate::transport::spawn_tick_loop(self.state.clone(), tick_hz));
+            .then(|| crate::tick::spawn_tick_loop(self.state.clone(), tick_hz));
         let authorize = Arc::new(authorize);
         let revalidate = Arc::new(revalidate);
         let mut approvals: JoinSet<(String, Value, bool)> = JoinSet::new();

@@ -18,12 +18,10 @@ use std::{
         Arc, Mutex as TaskMutex,
         atomic::{AtomicBool, Ordering},
     },
-    time::Duration,
 };
 use tokio::{
     sync::{Mutex, RwLock, broadcast, watch},
     task::JoinHandle,
-    time::MissedTickBehavior,
 };
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -547,15 +545,13 @@ fn start_tick<S: GameSimulation>(
         let snapshots = hosted.snapshots.clone();
         let measurements = hosted.measurements.clone();
         tokio::spawn(async move {
-            let interval = Duration::from_micros(1_000_000 / u64::from(tick_hz));
-            let mut ticker = tokio::time::interval(interval);
-            ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
+            let mut ticker = crate::tick::ticker(tick_hz);
             loop {
                 tokio::select! {
                     _ = stop.recv() => return,
                     deadline = ticker.tick() => {
                         if let Some(measurements) = &measurements {
-                            measurements.scheduled(deadline, interval);
+                            measurements.scheduled(deadline, ticker.period());
                         }
                         let mut runtime = runtime_measurements::lock(&runtime, measurements.as_ref()).await;
                         let scope = runtime.snapshot_scope();
@@ -582,6 +578,7 @@ fn start_tick<S: GameSimulation>(
 mod tests {
     use super::*;
     use crate::{DEFAULT_RECONNECT_GRACE_TICKS, DemoSimulation, ReconnectToken};
+    use std::time::Duration;
 
     fn id(value: &str) -> MatchId {
         MatchId::new(value).unwrap()

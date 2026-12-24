@@ -6,18 +6,21 @@ use crate::connection::{
     AdmissionRequest, ConnectionState, MAX_CONCURRENT_CONTROL_HANDLERS, handle_connection,
 };
 use crate::control::{ControlContext, ControlService, ControlServiceError, MatchControlService};
+use crate::listener::{self, ListenerError, Sessions};
 use crate::recovery::RecoveryImage;
 use crate::simulation::GameSimulation;
 use std::collections::BTreeMap;
 use std::error::Error;
 use std::fmt;
-use std::net::{IpAddr, SocketAddr};
+use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{Semaphore, mpsc, oneshot};
-use tokio::task::{JoinSet, spawn_blocking};
-use wtransport::{Endpoint, Identity, ServerConfig};
+use tokio::task::spawn_blocking;
+use wtransport::Endpoint;
+use wtransport::endpoint::IncomingSession;
+use wtransport::endpoint::endpoint_side::Server;
 
 #[derive(Clone, Debug)]
 pub struct MatchHostWebTransportConfig {
@@ -82,6 +85,15 @@ impl fmt::Display for MatchHostTransportError {
 }
 
 impl Error for MatchHostTransportError {}
+
+impl From<ListenerError> for MatchHostTransportError {
+    fn from(error: ListenerError) -> Self {
+        match error {
+            ListenerError::Identity(error) => Self::Identity(error),
+            ListenerError::Endpoint(error) => Self::Endpoint(error),
+        }
+    }
+}
 
 struct HostedServerState<S> {
     host: LiveMatchHost<S>,
@@ -173,45 +185,10 @@ pub(crate) async fn serve_live_host_inner<S: GameSimulation>(
     host.claim()
         .map_err(|_| MatchHostTransportError::HostAlreadyStarted)?;
     let _owner = ServingOwner(host.clone());
-    let identity = Identity::load_pemfiles(&config.certificate_pem, &config.private_key_pem)
-        .await
-        .map_err(|error| MatchHostTransportError::Identity(error.to_string()))?;
-    let server_config = server_config(&config, identity);
-    let endpoint = Endpoint::server(server_config)
-        .map_err(|error| MatchHostTransportError::Endpoint(error.to_string()))?;
+    let endpoint = bind(&config).await?;
 
-    if let Some(directory) = recovery
-        .as_ref()
-        .filter(|plan| plan.consume_on_start)
-        .map(|plan| plan.directory.clone())
-    {
-        let consumption = spawn_blocking(move || {
-            let result = consume_recovery_bundle(&directory);
-            let active_exists = directory.exists();
-            let consumed_exists = directory.file_name().is_some_and(|file_name| {
-                let mut consumed_name = file_name.to_os_string();
-                consumed_name.push(".consumed");
-                directory.with_file_name(consumed_name).exists()
-            });
-            (result, active_exists, consumed_exists)
-        })
-        .await;
-        match consumption {
-            Ok((Ok(()), _, _)) => {}
-            Ok((Err(error), false, false)) => {
-                eprintln!(
-                    "hosted recovery bundle was fully consumed but the final durability step reported an error; continuing with the already-restored authoritative state: {error}"
-                );
-            }
-            Ok((Err(error), _, _)) => {
-                return Err(MatchHostTransportError::Recovery(error.to_string()));
-            }
-            Err(error) => {
-                return Err(MatchHostTransportError::Recovery(format!(
-                    "recovery consumption task failed: {error}"
-                )));
-            }
-        }
+    if let Some(plan) = recovery.as_ref().filter(|plan| plan.consume_on_start) {
+        consume_host_recovery(plan.directory.clone()).await?;
     }
 
     let state = HostedServerState {
@@ -220,104 +197,118 @@ pub(crate) async fn serve_live_host_inner<S: GameSimulation>(
         control_handlers: Arc::new(Semaphore::new(MAX_CONCURRENT_CONTROL_HANDLERS)),
     };
     state.host.start().await;
-    let route_prefix = config.route_prefix.clone();
-    let allowed_origins = Arc::new(config.allowed_origins);
     if let Some(ready) = ready {
         let _ = ready.send(());
     }
 
-    let mut connections = JoinSet::new();
-    let incoming_session = |incoming: wtransport::endpoint::IncomingSession| {
-        let state = state.clone();
-        let route_prefix = route_prefix.clone();
-        let allowed_origins = Arc::clone(&allowed_origins);
-        async move {
-            let request = match incoming.await {
-                Ok(request) => request,
-                Err(error) => {
-                    eprintln!("WebTransport negotiation failed: {error}");
-                    return;
-                }
-            };
-            if let Some(allowed) = allowed_origins.as_ref()
-                && !allowed.allows(request.origin())
-            {
-                request.forbidden().await;
-                return;
-            }
-            let route = match route_prefix.parse(request.path()) {
-                Ok(Some(route)) if state.host.resolve_match(&route.match_id).await => route,
-                Ok(Some(_)) | Ok(None) | Err(_) => {
-                    let _ = request.not_found().await;
-                    return;
-                }
-            };
-            let connection = match request.accept().await {
-                Ok(connection) => connection,
-                Err(error) => {
-                    eprintln!("WebTransport acceptance failed: {error}");
-                    return;
-                }
-            };
-            let Some(connection_state) = state.connection_state(&route.match_id) else {
-                return;
-            };
-            let admission = match route.admission {
-                BrowserAdmission::New => AdmissionRequest::New,
-                BrowserAdmission::Reconnect(token) => AdmissionRequest::Reconnect(token),
-            };
-            if let Err(error) = handle_connection(connection, connection_state, admission).await {
-                eprintln!("hosted game session failed: {error}");
-            }
+    let entrance = Arc::new(Entrance {
+        route_prefix: config.route_prefix,
+        allowed_origins: config.allowed_origins,
+    });
+    let mut sessions = Sessions::new(&endpoint, |incoming| {
+        serve_session(incoming, state.clone(), Arc::clone(&entrance))
+    });
+    while let Some(()) = sessions.serve_until(shutdown_requests.recv()).await {
+        state.host.begin_drain().await;
+        sessions
+            .serve_until(tokio::time::sleep(config.drain_grace))
+            .await;
+        if let Some(plan) = &recovery
+            && let Err(error) = persist_host_recovery(&state, &plan.directory).await
+        {
+            eprintln!(
+                "graceful hosted shutdown aborted because recovery persistence failed: {error}"
+            );
+            continue;
+        }
+
+        state.host.stop().await;
+        endpoint.close(wtransport::VarInt::from_u32(0), b"server shutting down");
+        sessions.shutdown().await;
+        endpoint.wait_idle().await;
+        return Ok(());
+    }
+    // Nobody can request a shutdown any more.
+    sessions.serve_until(std::future::pending()).await
+}
+
+async fn bind(config: &MatchHostWebTransportConfig) -> Result<Endpoint<Server>, ListenerError> {
+    listener::bind(
+        config.bind_ip,
+        config.port,
+        &config.certificate_pem,
+        &config.private_key_pem,
+    )
+    .await
+}
+
+/// Which browser origins and routes reach a match.
+struct Entrance {
+    route_prefix: BrowserRoutePrefix,
+    allowed_origins: Option<BrowserOriginAllowlist>,
+}
+
+async fn serve_session<S: GameSimulation>(
+    incoming: IncomingSession,
+    state: HostedServerState<S>,
+    entrance: Arc<Entrance>,
+) {
+    let Some(request) = listener::negotiate(incoming).await else {
+        return;
+    };
+    if let Some(allowed) = &entrance.allowed_origins
+        && !allowed.allows(request.origin())
+    {
+        request.forbidden().await;
+        return;
+    }
+    let route = match entrance.route_prefix.parse(request.path()) {
+        Ok(Some(route)) if state.host.resolve_match(&route.match_id).await => route,
+        Ok(Some(_)) | Ok(None) | Err(_) => {
+            let _ = request.not_found().await;
+            return;
         }
     };
+    let Some(connection) = listener::accept(request).await else {
+        return;
+    };
+    let Some(connection_state) = state.connection_state(&route.match_id) else {
+        return;
+    };
+    let admission = match route.admission {
+        BrowserAdmission::New => AdmissionRequest::New,
+        BrowserAdmission::Reconnect(token) => AdmissionRequest::Reconnect(token),
+    };
+    if let Err(error) = handle_connection(connection, connection_state, admission).await {
+        eprintln!("hosted game session failed: {error}");
+    }
+}
 
-    let mut shutdown_channel_open = true;
-    loop {
-        tokio::select! {
-            incoming = endpoint.accept() => { connections.spawn(incoming_session(incoming)); },
-            completed = connections.join_next(), if !connections.is_empty() => {
-                if let Some(Err(error)) = completed {
-                    eprintln!("connection task failed: {error}");
-                }
-            },
-            shutdown = shutdown_requests.recv(), if shutdown_channel_open => {
-                let Some(()) = shutdown else {
-                    shutdown_channel_open = false;
-                    continue;
-                };
-
-                state.host.begin_drain().await;
-                let drain_deadline = tokio::time::sleep(config.drain_grace);
-                tokio::pin!(drain_deadline);
-                loop {
-                    tokio::select! {
-                        _ = &mut drain_deadline => break,
-                        incoming = endpoint.accept() => { connections.spawn(incoming_session(incoming)); },
-                        completed = connections.join_next(), if !connections.is_empty() => {
-                            if let Some(Err(error)) = completed {
-                                eprintln!("connection task failed: {error}");
-                            }
-                        },
-                    }
-                }
-
-                if let Some(plan) = &recovery
-                    && let Err(error) = persist_host_recovery(&state, &plan.directory).await
-                {
-                    eprintln!(
-                        "graceful hosted shutdown aborted because recovery persistence failed: {error}"
-                    );
-                    continue;
-                }
-
-                state.host.stop().await;
-                endpoint.close(wtransport::VarInt::from_u32(0), b"server shutting down");
-                connections.shutdown().await;
-                endpoint.wait_idle().await;
-                return Ok(());
-            }
+/// Consumes the bundle the host was restored from, so that a second start cannot restore it.
+async fn consume_host_recovery(directory: PathBuf) -> Result<(), MatchHostTransportError> {
+    let consumption = spawn_blocking(move || {
+        let result = consume_recovery_bundle(&directory);
+        let active_exists = directory.exists();
+        let consumed_exists = directory.file_name().is_some_and(|file_name| {
+            let mut consumed_name = file_name.to_os_string();
+            consumed_name.push(".consumed");
+            directory.with_file_name(consumed_name).exists()
+        });
+        (result, active_exists, consumed_exists)
+    })
+    .await;
+    match consumption {
+        Ok((Ok(()), _, _)) => Ok(()),
+        Ok((Err(error), false, false)) => {
+            eprintln!(
+                "hosted recovery bundle was fully consumed but the final durability step reported an error; continuing with the already-restored authoritative state: {error}"
+            );
+            Ok(())
         }
+        Ok((Err(error), _, _)) => Err(MatchHostTransportError::Recovery(error.to_string())),
+        Err(error) => Err(MatchHostTransportError::Recovery(format!(
+            "recovery consumption task failed: {error}"
+        ))),
     }
 }
 
@@ -368,18 +359,6 @@ async fn persist_host_recovery<S: GameSimulation>(
     result
 }
 
-fn server_config(config: &MatchHostWebTransportConfig, identity: Identity) -> ServerConfig {
-    let builder = ServerConfig::builder();
-    let builder = match config.bind_ip {
-        Some(ip) => builder.with_bind_address(SocketAddr::new(ip, config.port)),
-        None => builder.with_bind_default(config.port),
-    };
-    builder
-        .with_identity(identity)
-        .keep_alive_interval(Some(Duration::from_secs(3)))
-        .build()
-}
-
 async fn resume_host_after_failed_recovery<S: GameSimulation>(state: &HostedServerState<S>) {
     for (_, hosted) in state.host.entries() {
         hosted.runtime.lock().await.resume_after_failed_recovery();
@@ -393,6 +372,7 @@ mod tests {
         DEFAULT_RECONNECT_GRACE_TICKS, DemoSimulation, MatchHost, MatchHostServer,
         MatchHostServerError, MatchRuntime, RejectMatchControlService,
     };
+    use tokio::task::JoinSet;
 
     fn config() -> MatchHostWebTransportConfig {
         MatchHostWebTransportConfig {
@@ -408,18 +388,22 @@ mod tests {
 
     #[tokio::test]
     async fn managed_owner_listener_binds_only_the_configured_loopback_address() {
-        let mut config = config();
-        config.bind_ip = Some(std::net::Ipv4Addr::LOCALHOST.into());
-        let identity = Identity::self_signed(["localhost", "127.0.0.1"]).unwrap();
-        let endpoint = Endpoint::server(server_config(&config, identity)).unwrap();
+        let directory = crate::tests::test_support::TestDirectory::new();
+        let (_, certificate_pem, private_key_pem) = directory.self_signed_identity().await;
+        let mut config = MatchHostWebTransportConfig {
+            bind_ip: Some(std::net::Ipv4Addr::LOCALHOST.into()),
+            certificate_pem,
+            private_key_pem,
+            ..config()
+        };
+        let endpoint = bind(&config).await.ok().unwrap();
         let address = endpoint.local_addr().unwrap();
         assert_eq!(address.ip(), std::net::Ipv4Addr::LOCALHOST);
         assert_ne!(address.port(), 0);
         drop(endpoint);
 
         config.bind_ip = None;
-        let identity = Identity::self_signed(["localhost"]).unwrap();
-        let endpoint = Endpoint::server(server_config(&config, identity)).unwrap();
+        let endpoint = bind(&config).await.ok().unwrap();
         assert!(endpoint.local_addr().unwrap().ip().is_unspecified());
     }
 
@@ -431,20 +415,7 @@ mod tests {
 
         tokio::time::timeout(Duration::from_secs(20), async {
             let directory = TestDirectory::new();
-            let identity = Identity::self_signed(["localhost", "127.0.0.1"]).unwrap();
-            let hash = identity.certificate_chain().as_slice()[0].hash();
-            let certificate = directory.path().join("cert.pem");
-            let key = directory.path().join("key.pem");
-            identity
-                .certificate_chain()
-                .store_pemfile(&certificate)
-                .await
-                .unwrap();
-            identity
-                .private_key()
-                .store_secret_pemfile(&key)
-                .await
-                .unwrap();
+            let (hash, certificate, key) = directory.self_signed_identity().await;
             let reservation = std::net::UdpSocket::bind(("127.0.0.1", 0)).unwrap();
             let port = reservation.local_addr().unwrap().port();
             drop(reservation);
@@ -600,20 +571,7 @@ mod tests {
         }
         tokio::time::timeout(Duration::from_secs(20), async {
             let directory = TestDirectory::new();
-            let identity = Identity::self_signed(["localhost", "127.0.0.1"]).unwrap();
-            let hash = identity.certificate_chain().as_slice()[0].hash();
-            let certificate = directory.path().join("cert.pem");
-            let key = directory.path().join("key.pem");
-            identity
-                .certificate_chain()
-                .store_pemfile(&certificate)
-                .await
-                .unwrap();
-            identity
-                .private_key()
-                .store_secret_pemfile(&key)
-                .await
-                .unwrap();
+            let (hash, certificate, key) = directory.self_signed_identity().await;
             let reservation = std::net::UdpSocket::bind(("127.0.0.1", 0)).unwrap();
             let port = reservation.local_addr().unwrap().port();
             drop(reservation);

@@ -28,6 +28,15 @@ impl SnapshotPublication {
             Self::CommittedPlayers(frames) => frames.contains_key(&player),
         }
     }
+
+    /// The encoded frames this publication keeps in memory.
+    pub(crate) fn frame_bytes(&self) -> usize {
+        match self {
+            Self::Shared(frame) => frame.len(),
+            Self::PlayerScoped => 0,
+            Self::CommittedPlayers(frames) => frames.values().map(|frame| frame.len()).sum(),
+        }
+    }
 }
 
 /// Waits for the next publication, `None` once their source is gone. Publications a slow

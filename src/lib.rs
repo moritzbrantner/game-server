@@ -32,10 +32,14 @@ pub mod replay;
 pub mod runtime;
 #[cfg(feature = "transport")]
 pub mod runtime_measurements;
+#[cfg(feature = "transport")]
+mod tick;
 
 // The servers: one match over WebTransport, many matches, one match over WebRTC.
 #[cfg(feature = "transport")]
 mod hosting;
+#[cfg(feature = "transport")]
+mod listener;
 #[cfg(feature = "transport")]
 pub mod transport;
 #[cfg(feature = "webrtc-transport")]

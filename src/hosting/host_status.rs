@@ -1,31 +1,21 @@
+//! The read-only HTTP status surface of a host: its routes, its JSON and its listener.
+//! [`crate::MatchHostServer`] runs it beside the transport and tells it when serving starts
+//! and draining begins.
+
 use super::host::MatchId;
-use super::host_recovery::MatchHostRecoveryPlan;
-use super::host_transport::{MatchHostWebTransportConfig, serve_live_host_inner};
-use super::match_host_server::MatchHostServerError;
 use crate::LiveMatchHost;
-use crate::MatchControlService;
 use crate::simulation::GameSimulation;
 use hyper::body::Incoming;
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper::{Method, Request, Response, StatusCode, header};
 use hyper_util::rt::{TokioIo, TokioTimer};
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use tokio::net::TcpListener;
-use tokio::sync::{Semaphore, mpsc, oneshot};
-use tokio::task::{AbortHandle, JoinHandle, JoinSet};
-
-struct AuxiliaryTasks(Vec<AbortHandle>);
-impl Drop for AuxiliaryTasks {
-    fn drop(&mut self) {
-        for task in &self.0 {
-            task.abort();
-        }
-    }
-}
+use tokio::sync::{Semaphore, mpsc};
+use tokio::task::JoinSet;
 
 pub const HOST_STATUS_CONTRACT_VERSION: u16 = 1;
 pub const DEFAULT_HOST_STATUS_PORT: u16 = 8080;
@@ -58,7 +48,7 @@ struct ProcessFacts {
 }
 
 #[derive(Debug)]
-struct StatusState {
+pub(super) struct StatusState {
     process: ProcessFacts,
     serving: AtomicBool,
     draining: AtomicBool,
@@ -66,7 +56,7 @@ struct StatusState {
 }
 
 impl StatusState {
-    fn starting(max_matches: usize, accepts_placement: bool) -> Self {
+    pub(super) fn starting(max_matches: usize, accepts_placement: bool) -> Self {
         Self {
             process: ProcessFacts {
                 hosted_matches: 0,
@@ -105,7 +95,7 @@ impl StatusState {
         }
     }
 
-    fn mark_serving(&self) {
+    pub(super) fn mark_serving(&self) {
         self.serving.store(true, Ordering::Release);
     }
 
@@ -113,7 +103,7 @@ impl StatusState {
         self.serving.load(Ordering::Acquire)
     }
 
-    fn begin_process_drain(&self) {
+    pub(super) fn begin_process_drain(&self) {
         self.draining.store(true, Ordering::Release);
     }
 
@@ -180,120 +170,13 @@ impl StatusState {
     }
 }
 
-/// Serves the transport and the status listener together; see [`crate::MatchHostServer::status`].
-pub(crate) async fn serve_live_host_with_status<S>(
-    host: LiveMatchHost<S>,
-    control: Arc<dyn MatchControlService>,
-    transport_config: MatchHostWebTransportConfig,
-    status_config: MatchHostStatusConfig,
-    mut shutdown_requests: mpsc::Receiver<()>,
-    recovery: Option<MatchHostRecoveryPlan>,
-    allow_empty: bool,
-) -> Result<(), MatchHostServerError>
-where
-    S: GameSimulation,
-{
-    let listener = TcpListener::bind(status_bind_address(&transport_config, status_config))
-        .await
-        .map_err(|error| MatchHostServerError::Bind(error.to_string()))?;
-    let state = Arc::new(StatusState::starting(host.max_matches(), allow_empty));
-    let (transport_shutdown_sender, transport_shutdown_receiver) = mpsc::channel(4);
-    let (status_stop_sender, status_stop_receiver) = mpsc::channel(1);
-    let (transport_ready_sender, transport_ready_receiver) = oneshot::channel();
-
-    let forward_state = Arc::clone(&state);
-    let forward_transport_shutdown = transport_shutdown_sender.clone();
-    let shutdown_forwarder = tokio::spawn(async move {
-        while let Some(()) = shutdown_requests.recv().await {
-            forward_state.begin_process_drain();
-            if forward_transport_shutdown.send(()).await.is_err() {
-                break;
-            }
-        }
-    });
-
-    let ready_state = Arc::clone(&state);
-    let mut readiness_task = tokio::spawn(async move {
-        if transport_ready_receiver.await.is_ok() {
-            ready_state.mark_serving();
-        }
-    });
-    let mut status_task = tokio::spawn(serve_status_listener(
-        listener,
-        Arc::clone(&state),
-        host.clone(),
-        status_stop_receiver,
-    ));
-    let _auxiliary = AuxiliaryTasks(vec![
-        shutdown_forwarder.abort_handle(),
-        readiness_task.abort_handle(),
-        status_task.abort_handle(),
-    ]);
-    let transport = serve_live_host_inner(
-        host,
-        control,
-        transport_config,
-        transport_shutdown_receiver,
-        Some(transport_ready_sender),
-        recovery,
-        allow_empty,
-    );
-    tokio::pin!(transport);
-
-    tokio::select! {
-        transport_result = &mut transport => {
-            let _ = status_stop_sender.send(()).await;
-            let status_result = join_status_task(&mut status_task).await;
-            let _ = (&mut readiness_task).await;
-            shutdown_forwarder.abort();
-            let _ = shutdown_forwarder.await;
-            transport_result?;
-            status_result
-        }
-        status_result = &mut status_task => {
-            let status_result = status_result
-                .map_err(|error| MatchHostServerError::Task(error.to_string()))?;
-            state.begin_process_drain();
-            let _ = transport_shutdown_sender.send(()).await;
-            let transport_result = transport.await;
-            let _ = (&mut readiness_task).await;
-            shutdown_forwarder.abort();
-            let _ = shutdown_forwarder.await;
-            transport_result?;
-            match status_result {
-                Ok(()) => Err(MatchHostServerError::ExitedUnexpectedly),
-                Err(error) => Err(error),
-            }
-        }
-    }
-}
-
-/// The status listener follows the transport's bind address, so a host that serves
-/// players only on loopback does not publish its status to the network. Without one it
-/// keeps listening on every IPv4 interface.
-fn status_bind_address(
-    transport: &MatchHostWebTransportConfig,
-    status: MatchHostStatusConfig,
-) -> SocketAddr {
-    let ip = transport
-        .bind_ip
-        .unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED));
-    SocketAddr::new(ip, status.port)
-}
-
-async fn join_status_task(
-    task: &mut JoinHandle<Result<(), MatchHostServerError>>,
-) -> Result<(), MatchHostServerError> {
-    task.await
-        .map_err(|error| MatchHostServerError::Task(error.to_string()))?
-}
-
-async fn serve_status_listener<S: GameSimulation>(
+/// Answers status requests until `stop` receives a message.
+pub(super) async fn serve_status_listener<S: GameSimulation>(
     listener: TcpListener,
     state: Arc<StatusState>,
     host: LiveMatchHost<S>,
     mut stop: mpsc::Receiver<()>,
-) -> Result<(), MatchHostServerError> {
+) -> std::io::Result<()> {
     let connections = Arc::new(Semaphore::new(MAX_CONCURRENT_STATUS_CONNECTIONS));
     let mut http = http1::Builder::new();
     http.timer(TokioTimer::new())
@@ -305,8 +188,7 @@ async fn serve_status_listener<S: GameSimulation>(
             _ = stop.recv() => return Ok(()),
             _ = requests.join_next(), if !requests.is_empty() => {},
             accepted = listener.accept() => {
-                let (stream, _) = accepted
-                    .map_err(|error| MatchHostServerError::Serve(error.to_string()))?;
+                let (stream, _) = accepted?;
                 let Ok(permit) = Arc::clone(&connections).try_acquire_owned() else {
                     continue;
                 };
@@ -459,267 +341,10 @@ fn not_found() -> HttpResponse {
 mod tests {
     use super::*;
 
-    use crate::tests::test_support::TestDirectory;
-    use crate::{
-        BrowserRoutePrefix, DemoSimulation, MatchHost, MatchHostRecoveryConfig, MatchHostServer,
-        MatchRuntime, WELCOME_BYTES, decode_welcome, prepare_live_match_host_for_recovery,
-    };
+    use crate::tests::test_support::http_get as http;
+    use crate::{DemoSimulation, MatchHost};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpStream;
-    use wtransport::{ClientConfig, Endpoint, Identity};
-
-    async fn http(port: u16, path: &str) -> String {
-        let mut stream = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
-        stream
-            .write_all(format!("GET {path} HTTP/1.1\r\nHost: localhost\r\n\r\n").as_bytes())
-            .await
-            .unwrap();
-        let mut response = String::new();
-        stream.read_to_string(&mut response).await.unwrap();
-        response
-    }
-    async fn welcome(connection: &wtransport::Connection) -> crate::Welcome {
-        let mut stream = connection.accept_uni().await.unwrap();
-        let mut bytes = [0; WELCOME_BYTES];
-        stream.read_exact(&mut bytes).await.unwrap();
-        decode_welcome(&bytes).unwrap()
-    }
-    fn factory(_: &MatchId) -> Result<DemoSimulation, std::convert::Infallible> {
-        Ok(DemoSimulation::new())
-    }
-
-    #[tokio::test]
-    async fn status_listener_follows_the_transport_bind_address() {
-        let mut transport = MatchHostWebTransportConfig {
-            port: 0,
-            bind_ip: Some(Ipv4Addr::LOCALHOST.into()),
-            certificate_pem: "cert.pem".into(),
-            private_key_pem: "key.pem".into(),
-            route_prefix: BrowserRoutePrefix::new("/game").unwrap(),
-            allowed_origins: None,
-            drain_grace: Duration::ZERO,
-        };
-        let status = MatchHostStatusConfig { port: 0 };
-        let listener = TcpListener::bind(status_bind_address(&transport, status))
-            .await
-            .unwrap();
-        assert!(listener.local_addr().unwrap().ip().is_loopback());
-        // Without a configured address the listener keeps its every-interface default.
-        transport.bind_ip = None;
-        assert_eq!(
-            status_bind_address(&transport, MatchHostStatusConfig { port: 8080 }),
-            SocketAddr::from((Ipv4Addr::UNSPECIFIED, 8080))
-        );
-    }
-
-    #[tokio::test]
-    async fn live_transport_status_retirement_and_manifest_recovery_work_without_process_reconfiguration()
-     {
-        tokio::time::timeout(Duration::from_secs(20), async {
-            let directory = TestDirectory::new();
-            let identity = Identity::self_signed(["localhost", "127.0.0.1"]).unwrap();
-            let hash = identity.certificate_chain().as_slice()[0].hash();
-            let cert = directory.path().join("cert.pem");
-            let key = directory.path().join("key.pem");
-            identity
-                .certificate_chain()
-                .store_pemfile(&cert)
-                .await
-                .unwrap();
-            identity
-                .private_key()
-                .store_secret_pemfile(&key)
-                .await
-                .unwrap();
-            let udp = std::net::UdpSocket::bind(("127.0.0.1", 0)).unwrap();
-            let port = udp.local_addr().unwrap().port();
-            drop(udp);
-            let tcp = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
-            let status_port = tcp.local_addr().unwrap().port();
-            drop(tcp);
-            let prefix = BrowserRoutePrefix::new("/game").unwrap();
-            let config = MatchHostWebTransportConfig {
-                port,
-                bind_ip: None,
-                certificate_pem: cert,
-                private_key_pem: key,
-                route_prefix: prefix.clone(),
-                allowed_origins: None,
-                drain_grace: Duration::ZERO,
-            };
-            let recovery = MatchHostRecoveryConfig {
-                directory: directory.path().join("recovery"),
-            };
-            let prepared = prepare_live_match_host_for_recovery(
-                Vec::new(),
-                factory,
-                2,
-                1000,
-                recovery.clone(),
-            )
-            .await
-            .unwrap();
-            let host = prepared.host();
-            let (shutdown, receiver) = mpsc::channel(1);
-            let mut tasks = JoinSet::new();
-            let first_config = config.clone();
-            tasks.spawn(async move {
-                MatchHostServer::new(prepared, first_config)
-                    .status(MatchHostStatusConfig { port: status_port })
-                    .shutdown(receiver)
-                    .serve()
-                    .await
-            });
-            while !host.is_serving() {
-                tokio::task::yield_now().await;
-            }
-            while !http(status_port, "/readyz")
-                .await
-                .starts_with("HTTP/1.1 200")
-            {
-                tokio::task::yield_now().await;
-            }
-            let status = http(status_port, "/status").await;
-            assert!(status.contains("\"hostedMatches\":0"));
-            assert!(status.contains("\"remainingMatches\":2"));
-            let client = Endpoint::client(
-                ClientConfig::builder()
-                    .with_bind_default()
-                    .with_server_certificate_hashes([hash])
-                    .build(),
-            )
-            .unwrap();
-            let alpha = MatchId::new("created-alpha").unwrap();
-            let beta = MatchId::new("created-beta").unwrap();
-            let url = |path: String| format!("https://127.0.0.1:{port}{path}");
-            assert!(
-                client
-                    .connect(url(prefix.match_path(&alpha)))
-                    .await
-                    .is_err()
-            );
-            host.place(
-                alpha.clone(),
-                MatchRuntime::new_with_replay_capture(DemoSimulation::new(), 1000),
-            )
-            .await
-            .unwrap();
-            host.place(
-                beta.clone(),
-                MatchRuntime::new_with_replay_capture(DemoSimulation::new(), 1000),
-            )
-            .await
-            .unwrap();
-            let status = http(status_port, "/status").await;
-            assert!(status.contains("\"hostedMatches\":2"));
-            assert!(status.contains("\"remainingMatches\":0"));
-            assert!(
-                http(status_port, "/readyz")
-                    .await
-                    .starts_with("HTTP/1.1 200")
-            );
-            let alpha_connection = client
-                .connect(url(prefix.match_path(&alpha)))
-                .await
-                .unwrap();
-            let alpha_welcome = welcome(&alpha_connection).await;
-            let beta_connection = client.connect(url(prefix.match_path(&beta))).await.unwrap();
-            let beta_welcome = welcome(&beta_connection).await;
-            alpha_connection.receive_datagram().await.unwrap();
-            beta_connection.receive_datagram().await.unwrap();
-            host.retire(&beta).await.unwrap();
-            beta_connection.closed().await;
-            assert!(
-                http(status_port, "/matches/created-beta/status")
-                    .await
-                    .starts_with("HTTP/1.1 404")
-            );
-            assert!(client.connect(url(prefix.match_path(&beta))).await.is_err());
-            assert!(
-                client
-                    .connect(url(prefix.reconnect_path(
-                        &beta,
-                        crate::ReconnectToken(beta_welcome.reconnect_token)
-                    )))
-                    .await
-                    .is_err()
-            );
-            // The unrelated live match keeps publishing after retirement.
-            alpha_connection.receive_datagram().await.unwrap();
-            host.place(
-                beta.clone(),
-                MatchRuntime::new_with_replay_capture(DemoSimulation::new(), 1000),
-            )
-            .await
-            .unwrap();
-            if let Ok(stale) = client
-                .connect(url(prefix.reconnect_path(
-                    &beta,
-                    crate::ReconnectToken(beta_welcome.reconnect_token),
-                )))
-                .await
-            {
-                assert!(
-                    stale.accept_uni().await.is_err(),
-                    "reused ID must reject the previous runtime's token"
-                );
-            }
-            let replacement = client.connect(url(prefix.match_path(&beta))).await.unwrap();
-            welcome(&replacement).await;
-            host.retire(&beta).await.unwrap();
-            replacement.closed().await;
-            shutdown.send(()).await.unwrap();
-            tasks.join_next().await.unwrap().unwrap().unwrap();
-            alpha_connection.closed().await;
-            assert!(!host.is_serving());
-            assert!(recovery.directory.join("manifest").exists());
-            let prepared = prepare_live_match_host_for_recovery(
-                Vec::new(),
-                factory,
-                2,
-                1000,
-                recovery.clone(),
-            )
-            .await
-            .unwrap();
-            let recovered = prepared.host();
-            assert_eq!(recovered.statuses().await.len(), 1);
-            assert_eq!(recovered.statuses().await[0].id, alpha);
-            let (shutdown, receiver) = mpsc::channel(1);
-            tasks.spawn(async move {
-                MatchHostServer::new(prepared, config)
-                    .status(MatchHostStatusConfig { port: status_port })
-                    .shutdown(receiver)
-                    .serve()
-                    .await
-            });
-            while !recovered.is_serving() {
-                tokio::select! {
-                    result = tasks.join_next() => panic!("restarted server exited before readiness: {result:?}"),
-                    _ = tokio::task::yield_now() => {},
-                }
-            }
-            assert!(
-                !recovery.directory.exists(),
-                "bound startup must consume recovery before serving"
-            );
-            let restored = client
-                .connect(url(prefix.reconnect_path(
-                    &alpha,
-                    crate::ReconnectToken(alpha_welcome.reconnect_token),
-                )))
-                .await
-                .unwrap();
-            let restored_welcome = welcome(&restored).await;
-            assert_eq!(restored_welcome.player_id, alpha_welcome.player_id);
-            assert!(restored_welcome.connection_epoch > alpha_welcome.connection_epoch);
-            assert!(client.connect(url(prefix.match_path(&beta))).await.is_err());
-            shutdown.send(()).await.unwrap();
-            tasks.join_next().await.unwrap().unwrap().unwrap();
-        })
-        .await
-        .expect("live placement, retirement and recovery must finish on loopback");
-    }
 
     fn state() -> StatusState {
         StatusState {

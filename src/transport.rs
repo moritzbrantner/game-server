@@ -1,13 +1,15 @@
 use crate::connection::{
-    AdmissionRequest, ConnectionState as ServerState, MAX_CONCURRENT_CONTROL_HANDLERS,
-    SNAPSHOT_CHANNEL_DEPTH, SnapshotPublication, handle_connection, snapshot_publication,
+    AdmissionRequest, ConnectionState, MAX_CONCURRENT_CONTROL_HANDLERS, SNAPSHOT_CHANNEL_DEPTH,
+    SnapshotPublication, handle_connection,
 };
 use crate::control::{ControlService, RejectControlService};
+use crate::listener::{self, ListenerError, Sessions};
 use crate::recovery::RecoveryImage;
-use crate::runtime::{MatchRuntime, RuntimeError};
-use crate::runtime_measurements::{RuntimeMeasurements, RuntimeTiming};
+use crate::runtime::MatchRuntime;
+use crate::runtime_measurements::RuntimeMeasurements;
 use crate::session::ReconnectToken;
 use crate::simulation::GameSimulation;
+use crate::tick::spawn_tick_loop;
 use std::error::Error;
 use std::fmt;
 use std::fs::{self, File};
@@ -16,9 +18,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{Mutex, Semaphore, broadcast, mpsc};
-use tokio::task::{JoinSet, spawn_blocking};
-use tokio::time::MissedTickBehavior;
-use wtransport::{Endpoint, Identity, ServerConfig};
+use tokio::task::spawn_blocking;
+use wtransport::endpoint::IncomingSession;
 
 #[derive(Clone, Debug)]
 pub struct WebTransportConfig {
@@ -60,6 +61,15 @@ impl fmt::Display for TransportError {
 }
 
 impl Error for TransportError {}
+
+impl From<ListenerError> for TransportError {
+    fn from(error: ListenerError) -> Self {
+        match error {
+            ListenerError::Identity(error) => Self::Identity(error),
+            ListenerError::Endpoint(error) => Self::Endpoint(error),
+        }
+    }
+}
 
 /// Serves one match over WebTransport at `config.session_path`.
 ///
@@ -149,16 +159,13 @@ async fn serve_inner<S: GameSimulation>(
         ));
     }
 
-    let identity = Identity::load_pemfiles(&config.certificate_pem, &config.private_key_pem)
-        .await
-        .map_err(|error| TransportError::Identity(error.to_string()))?;
-    let server_config = ServerConfig::builder()
-        .with_bind_default(config.port)
-        .with_identity(identity)
-        .keep_alive_interval(Some(Duration::from_secs(3)))
-        .build();
-    let endpoint = Endpoint::server(server_config)
-        .map_err(|error| TransportError::Endpoint(error.to_string()))?;
+    let endpoint = listener::bind(
+        None,
+        config.port,
+        &config.certificate_pem,
+        &config.private_key_pem,
+    )
+    .await?;
 
     let mut runtime = build_runtime(
         simulation,
@@ -171,7 +178,7 @@ async fn serve_inner<S: GameSimulation>(
     let tick_hz = runtime.tick_hz();
     let (snapshots, _) = broadcast::channel::<SnapshotPublication>(SNAPSHOT_CHANNEL_DEPTH);
     let (shutdown, _) = broadcast::channel::<()>(1);
-    let state = ServerState {
+    let state = ConnectionState {
         measurements,
         runtime: Arc::new(Mutex::new(runtime)),
         control,
@@ -182,78 +189,47 @@ async fn serve_inner<S: GameSimulation>(
     };
     let mut tick_task = spawn_tick_loop(state.clone(), tick_hz);
 
-    let mut connections = JoinSet::new();
-    let incoming_session = |incoming: wtransport::endpoint::IncomingSession| {
-        let state = state.clone();
-        let session_path = config.session_path.clone();
-        async move {
-            let request = match incoming.await {
-                Ok(request) => request,
-                Err(error) => {
-                    eprintln!("WebTransport negotiation failed: {error}");
-                    return;
-                }
-            };
-            let Some(admission) = parse_admission_request(request.path(), &session_path) else {
-                let _ = request.not_found().await;
-                return;
-            };
-            let connection = match request.accept().await {
-                Ok(connection) => connection,
-                Err(error) => {
-                    eprintln!("WebTransport acceptance failed: {error}");
-                    return;
-                }
-            };
-            if let Err(error) = handle_connection(connection, state, admission).await {
-                eprintln!("game session failed: {error}");
+    let mut sessions = Sessions::new(&endpoint, |incoming| {
+        serve_session(incoming, state.clone(), config.session_path.clone())
+    });
+    while let Some(()) = sessions.serve_until(shutdown_requests.recv()).await {
+        state.runtime.lock().await.begin_drain();
+        sessions
+            .serve_until(tokio::time::sleep(config.drain_grace))
+            .await;
+        match persist_graceful_recovery(&state, config.recovery_path.as_deref()).await {
+            Ok(()) => {
+                let _ = state.shutdown.send(());
+                tick_task.shutdown().await;
+                sessions.shutdown().await;
+                return Ok(());
+            }
+            Err(error) => {
+                eprintln!("graceful shutdown aborted because recovery persistence failed: {error}");
             }
         }
+    }
+    // Nobody can request a shutdown any more.
+    sessions.serve_until(std::future::pending()).await
+}
+
+async fn serve_session<S: GameSimulation>(
+    incoming: IncomingSession,
+    state: ConnectionState<S>,
+    session_path: String,
+) {
+    let Some(request) = listener::negotiate(incoming).await else {
+        return;
     };
-
-    let mut shutdown_channel_open = true;
-    loop {
-        tokio::select! {
-            incoming = endpoint.accept() => { connections.spawn(incoming_session(incoming)); },
-            completed = connections.join_next(), if !connections.is_empty() => {
-                if let Some(Err(error)) = completed {
-                    eprintln!("connection task failed: {error}");
-                }
-            },
-            shutdown = shutdown_requests.recv(), if shutdown_channel_open => {
-                let Some(()) = shutdown else {
-                    shutdown_channel_open = false;
-                    continue;
-                };
-
-                state.runtime.lock().await.begin_drain();
-                let drain_deadline = tokio::time::sleep(config.drain_grace);
-                tokio::pin!(drain_deadline);
-                loop {
-                    tokio::select! {
-                        _ = &mut drain_deadline => break,
-                        incoming = endpoint.accept() => { connections.spawn(incoming_session(incoming)); },
-                        completed = connections.join_next(), if !connections.is_empty() => {
-                            if let Some(Err(error)) = completed {
-                                eprintln!("connection task failed: {error}");
-                            }
-                        },
-                    }
-                }
-
-                match persist_graceful_recovery(&state, config.recovery_path.as_deref()).await {
-                    Ok(()) => {
-                        let _ = state.shutdown.send(());
-                        tick_task.shutdown().await;
-                        connections.shutdown().await;
-                        return Ok(());
-                    }
-                    Err(error) => {
-                        eprintln!("graceful shutdown aborted because recovery persistence failed: {error}");
-                    }
-                }
-            }
-        }
+    let Some(admission) = parse_admission_request(request.path(), &session_path) else {
+        let _ = request.not_found().await;
+        return;
+    };
+    let Some(connection) = listener::accept(request).await else {
+        return;
+    };
+    if let Err(error) = handle_connection(connection, state, admission).await {
+        eprintln!("game session failed: {error}");
     }
 }
 
@@ -283,7 +259,7 @@ fn build_runtime<S: GameSimulation>(
 }
 
 async fn persist_graceful_recovery<S: GameSimulation>(
-    state: &ServerState<S>,
+    state: &ConnectionState<S>,
     recovery_path: Option<&Path>,
 ) -> Result<(), String> {
     let image = {
@@ -329,50 +305,6 @@ fn consume_recovery_file(path: &Path) -> Result<(), TransportError> {
             .map_err(|error| TransportError::Recovery(error.to_string()))?;
     }
     Ok(())
-}
-
-pub(crate) fn spawn_tick_loop<S: GameSimulation>(
-    state: ServerState<S>,
-    tick_hz: u16,
-) -> JoinSet<()> {
-    let mut tasks = JoinSet::new();
-    tasks.spawn(async move {
-        let interval = Duration::from_micros(1_000_000_u64 / u64::from(tick_hz));
-        let mut ticker = tokio::time::interval(interval);
-        ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
-        loop {
-            let deadline = ticker.tick().await;
-            if let Some(measurements) = &state.measurements {
-                measurements.scheduled(deadline, interval);
-            }
-            let (scope, snapshot) = {
-                let mut runtime = state.lock_runtime().await;
-                let snapshot = match runtime.advance_tick() {
-                    Ok(snapshot) => snapshot,
-                    Err(RuntimeError::Frozen) => continue,
-                    Err(error) => {
-                        eprintln!("authoritative tick failed: {error}");
-                        continue;
-                    }
-                };
-                let scope = runtime.snapshot_scope();
-                (scope, snapshot)
-            };
-            match snapshot_publication(scope, snapshot, state.measurements.as_ref()) {
-                Ok(publication) => {
-                    RuntimeMeasurements::time(
-                        state.measurements.as_ref(),
-                        RuntimeTiming::SnapshotPublication,
-                        || {
-                            let _ = state.snapshots.send(publication);
-                        },
-                    );
-                }
-                Err(error) => eprintln!("snapshot encoding failed: {error}"),
-            }
-        }
-    });
-    tasks
 }
 
 fn parse_admission_request(path: &str, session_path: &str) -> Option<AdmissionRequest> {
@@ -451,27 +383,5 @@ mod tests {
             "game-server-transport-recovery-{}-{nonce}.bin",
             std::process::id()
         ))
-    }
-    #[tokio::test]
-    async fn dropping_tick_owner_closes_the_snapshot_source() {
-        let (snapshots, mut published) = broadcast::channel(SNAPSHOT_CHANNEL_DEPTH);
-        let (shutdown, _) = broadcast::channel(1);
-        let state = ServerState {
-            measurements: None,
-            runtime: Arc::new(Mutex::new(MatchRuntime::new(DemoSimulation::new(), 10))),
-            control: Arc::new(RejectControlService),
-            control_handlers: Arc::new(Semaphore::new(MAX_CONCURRENT_CONTROL_HANDLERS)),
-            snapshots,
-            shutdown,
-            admission_gate: None,
-        };
-        let ticks = spawn_tick_loop(state, 20);
-        published.recv().await.unwrap();
-        drop(ticks);
-        tokio::time::timeout(Duration::from_secs(1), async {
-            while published.recv().await.is_ok() {}
-        })
-        .await
-        .expect("cancelled server must release its tick task and runtime");
     }
 }
