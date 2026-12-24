@@ -185,7 +185,9 @@ impl<S: GameSimulation> LiveMatchHost<S> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{MatchHost, MatchRuntime, ReconnectToken, checkpoint_tests::CounterSimulation};
+    use crate::{
+        MatchHost, MatchRuntime, ReconnectToken, tests::checkpoint_tests::CounterSimulation,
+    };
     use std::sync::{
         Mutex as StdMutex,
         atomic::{AtomicUsize, Ordering},

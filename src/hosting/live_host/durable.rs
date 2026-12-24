@@ -20,10 +20,7 @@ use std::{
     sync::{Arc, Weak, atomic::Ordering},
     time::Duration,
 };
-use tokio::{
-    sync::{Mutex, broadcast},
-    time::MissedTickBehavior,
-};
+use tokio::sync::{Mutex, broadcast};
 
 /// Whether a durable match holds simulation that is not yet committed.
 /// Updated under the runtime lock, so a lock holder reads a consistent value.
@@ -214,7 +211,10 @@ impl<S: GameSimulation> Pipeline<S> {
             )
         };
         self.pending_snapshot = None;
-        self.fixed_bytes = checkpoint_bytes + publication.as_ref().map_or(0, publication_bytes);
+        self.fixed_bytes = checkpoint_bytes
+            + publication
+                .as_ref()
+                .map_or(0, SnapshotPublication::frame_bytes);
         self.pending_journal_bytes = 0;
         self.last_growth = 0;
         self.cursor = runtime.replay_len();
@@ -411,14 +411,6 @@ impl<S: GameSimulation> Pipeline<S> {
     }
 }
 
-fn publication_bytes(publication: &SnapshotPublication) -> usize {
-    match publication {
-        SnapshotPublication::Shared(frame) => frame.len(),
-        SnapshotPublication::PlayerScoped => 0,
-        SnapshotPublication::CommittedPlayers(frames) => frames.values().map(|f| f.len()).sum(),
-    }
-}
-
 /// The durable tick loop of one match. Host stop aborts it (the in-flight
 /// commit is cancelled and the writer fenced); match shutdown (retirement)
 /// lets it settle the in-flight commit first, publishing nothing more.
@@ -460,9 +452,7 @@ async fn run_pipeline<S: GameSimulation>(
     let current_tick = pipeline.runtime.lock().await.current_tick();
     pipeline.committed_tick = current_tick;
     pipeline.latest_tick = current_tick;
-    let interval = Duration::from_micros(1_000_000 / u64::from(tick_hz));
-    let mut ticker = tokio::time::interval(interval);
-    ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    let mut ticker = crate::tick::ticker(tick_hz);
     loop {
         let in_flight = pipeline.in_flight.is_some();
         tokio::select! {
@@ -481,7 +471,7 @@ async fn run_pipeline<S: GameSimulation>(
                 }
             }
             deadline = ticker.tick() => {
-                if !pipeline.tick(deadline, interval).await {
+                if !pipeline.tick(deadline, ticker.period()).await {
                     return;
                 }
             }

@@ -1,9 +1,9 @@
 //! The replay binary format: framing, record kinds, and version selection.
+use super::baseline::{MAX_BASELINE_BODY_BYTES, ReplayBaseline};
 use super::{ReplayError, ReplayRecord};
 use crate::protocol::{
     CommandLane, MAX_COMMAND_PAYLOAD_BYTES, MAX_SNAPSHOT_PAYLOAD_BYTES, snapshot_hash,
 };
-use crate::replay_baseline::{MAX_BASELINE_BODY_BYTES, ReplayBaseline};
 use crate::simulation::SimulationSnapshot;
 
 /// Newest replay format: version 6 adds match-level trusted inputs (kind 9).
