@@ -22,7 +22,9 @@ The reliable welcome stream carries admission/reconnect metadata. Realtime game 
 - [x] Keep the runtime authoritative over scheduling, identity, sequencing, and snapshot publication.
 - [x] Provide a reference deterministic simulation for tests/examples only.
 
-## Milestone D — physics integration — completed first adapter
+## Milestone D — physics integration — completed first adapter, later removed
+
+The optional adapter was dropped in #56 because no game used it. Games run their own physics in their simulation crates.
 
 - [x] Add an adapter boundary for `physics-engine` rather than duplicating collision/physics logic.
 - [x] Pin integration to an explicit `physics-engine` revision and keep it optional for games without physics.
