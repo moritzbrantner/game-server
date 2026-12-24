@@ -1,5 +1,6 @@
 use super::peer::{self, Channels, Peer};
-use super::{Lobby, Result, WebRtcError};
+use super::{Lobby, Result, SIGNAL_ADAPTER, TICKET_BYTES, WebRtcError};
+use crate::protocol::COMMAND_REJECTION_KIND;
 use crate::{
     CommandRejectionFrame, ControlResponse, MatchId, ReconnectToken, ReliableCommandAck,
     SnapshotFrame, SnapshotReassembler, Welcome,
@@ -7,7 +8,13 @@ use crate::{
 use serde_json::json;
 use std::collections::VecDeque;
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::time::timeout;
+
+/// Covers the host's approval of the guest (up to a minute) and the negotiation after it.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(100);
+const ACK_TIMEOUT: Duration = Duration::from_secs(10);
+const CONTROL_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Selected-path observations only; no SDP, addresses or ICE credentials.
 #[derive(Clone, Debug, Default, serde::Serialize)]
@@ -89,7 +96,7 @@ impl WebRtcClient {
             return Err(WebRtcError("game authorization exceeds limit"));
         }
         timeout(
-            std::time::Duration::from_secs(100),
+            CONNECT_TIMEOUT,
             Self::negotiate(
                 lobby,
                 match_id,
@@ -120,7 +127,7 @@ impl WebRtcClient {
         let mut channels = peer.create_channels().await?;
         let offer = peer.local_description(true).await?;
         let host = lobby.host_participant_id().to_owned();
-        lobby.signal(&host,json!({"adapter":"game-server-webrtc-v1","kind":"offer","matchId":match_id.as_str(),"description":offer,"authorization":authorization,"contentVersion":if content_requested {Some(1)} else {None}})).await?;
+        lobby.signal(&host,json!({"adapter":SIGNAL_ADAPTER,"kind":"offer","matchId":match_id.as_str(),"description":offer,"authorization":authorization,"contentVersion":if content_requested {Some(1)} else {None}})).await?;
         let ticket = loop {
             let event = lobby.receive().await?;
             if event["type"] == "error" {
@@ -130,13 +137,13 @@ impl WebRtcClient {
                 continue;
             }
             let payload = &event["payload"];
-            if payload["adapter"] != "game-server-webrtc-v1"
+            if payload["adapter"] != SIGNAL_ADAPTER
                 || payload["matchId"] != match_id.as_str()
                 || payload["kind"] != "answer"
             {
                 continue;
             }
-            let ticket: [u8; 32] = serde_json::from_value(payload["ticket"].clone())?;
+            let ticket: [u8; TICKET_BYTES] = serde_json::from_value(payload["ticket"].clone())?;
             if content_requested && payload["contentVersion"] == 1 {
                 channels.content = Some(peer.create_content_channel().await?);
             }
@@ -193,11 +200,7 @@ impl WebRtcClient {
         let frame =
             crate::encode_command(sequence, payload).map_err(|_| WebRtcError("invalid intent"))?;
         // Latest-wins input never waits for the reliable lane or a full send queue.
-        self.channels
-            .realtime
-            .try_send(bytes::BytesMut::from(frame.as_slice()))
-            .await?;
-        Ok(())
+        peer::try_send(&self.channels.realtime, &frame).await
     }
 
     /// Send one one-shot command and wait for the existing lane acknowledgement.
@@ -207,7 +210,7 @@ impl WebRtcClient {
             .map_err(|_| WebRtcError("invalid reliable command"))?;
         peer::send(&self.channels.commands, &frame).await?;
         let bytes = timeout(
-            std::time::Duration::from_secs(10),
+            ACK_TIMEOUT,
             peer::receive(&self.channels.commands, crate::RELIABLE_COMMAND_ACK_BYTES),
         )
         .await
@@ -242,7 +245,7 @@ impl WebRtcClient {
             peer::send(&self.channels.session, &frame).await?;
             loop {
                 let response = peer::receive(&self.channels.session, peer::RELIABLE_LIMIT).await?;
-                if response.get(1) == Some(&5) {
+                if response.get(1) == Some(&COMMAND_REJECTION_KIND) {
                     if self.rejections.len() >= 32 {
                         return Err(WebRtcError("command rejection queue full"));
                     }
@@ -256,7 +259,7 @@ impl WebRtcClient {
                     .map_err(|_| WebRtcError("invalid control response"));
             }
         };
-        let result = timeout(std::time::Duration::from_secs(5), exchange)
+        let result = timeout(CONTROL_TIMEOUT, exchange)
             .await
             .unwrap_or(Err(WebRtcError("control response timed out")));
         if result.is_err() {
@@ -290,7 +293,7 @@ impl WebRtcClient {
         let token = ReconnectToken(self.welcome.reconnect_token);
         self.peer.pc.close().await?;
         timeout(
-            std::time::Duration::from_secs(100),
+            CONNECT_TIMEOUT,
             Self::negotiate(
                 self.lobby,
                 self.match_id,
