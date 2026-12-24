@@ -7,6 +7,7 @@ mod client;
 mod content;
 mod peer;
 mod server;
+mod session;
 mod setup;
 
 pub use client::{ConnectionMetrics, WebRtcClient};
@@ -45,6 +46,12 @@ impl From<serde_json::Error> for WebRtcError {
 }
 
 type Result<T> = std::result::Result<T, WebRtcError>;
+
+/// Names this protocol in every signaling payload; both ends ignore any other adapter.
+const SIGNAL_ADAPTER: &str = "game-server-webrtc-v1";
+
+/// Single-use proof in the host's answer that the guest returns before admission.
+const TICKET_BYTES: usize = 32;
 
 /// Server-first admission readiness marker on negotiated session channel 1.
 pub const ADMISSION_READY: [u8; 5] = *b"GSAD\x01";

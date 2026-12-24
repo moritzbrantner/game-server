@@ -8,38 +8,54 @@ use std::sync::Arc;
 use tokio::sync::{Mutex, Semaphore};
 use tokio::task::JoinSet;
 
-pub(crate) async fn dispatch_control<S: GameSimulation>(
-    runtime: Arc<Mutex<MatchRuntime<S>>>,
-    context: ControlContext,
-    control: Arc<dyn ControlService>,
-    control_handlers: Arc<Semaphore>,
-    payload: Vec<u8>,
-    measurements: Option<&RuntimeMeasurements>,
-) -> Result<Result<Vec<u8>, ControlServiceError>, String> {
-    let waiting = measurements.map(|one| one.span(RuntimeTiming::ControlQueueWait));
-    let handler_permit = control_handlers
-        .acquire_owned()
-        .await
-        .map_err(|_| "reliable-control handler capacity closed".to_owned())?;
-    drop(waiting);
-    // Dropping the exchange aborts work still queued in the blocking pool.
-    // Already-running handlers retain their permits until they actually exit.
-    let mut handler = JoinSet::new();
-    handler.spawn_blocking(move || {
-        let _handler_permit = handler_permit;
-        runtime
-            .blocking_lock()
-            .validate_connection(context.player_id, context.connection_epoch)
-            .map_err(|error| error.to_string())?;
-        // External work must not hold the authoritative runtime lock. Handlers
-        // still use the epoch to fence external effects committed after dispatch.
-        Ok(control.handle(context, &payload))
-    });
-    handler
-        .join_next()
-        .await
-        .ok_or_else(|| "reliable-control handler was not spawned".to_owned())?
-        .map_err(|error| format!("reliable-control handler task failed: {error}"))?
+/// What one control request needs to reach the game's handler for its connection.
+pub(crate) struct ControlDispatch<S> {
+    pub(super) runtime: Arc<Mutex<MatchRuntime<S>>>,
+    pub(super) context: ControlContext,
+    pub(super) control: Arc<dyn ControlService>,
+    pub(super) handlers: Arc<Semaphore>,
+    pub(super) measurements: Option<RuntimeMeasurements>,
+}
+
+impl<S: GameSimulation> ControlDispatch<S> {
+    pub(crate) async fn handle(
+        self,
+        payload: Vec<u8>,
+    ) -> Result<Result<Vec<u8>, ControlServiceError>, String> {
+        let Self {
+            runtime,
+            context,
+            control,
+            handlers,
+            measurements,
+        } = self;
+        let waiting = measurements
+            .as_ref()
+            .map(|one| one.span(RuntimeTiming::ControlQueueWait));
+        let handler_permit = handlers
+            .acquire_owned()
+            .await
+            .map_err(|_| "reliable-control handler capacity closed".to_owned())?;
+        drop(waiting);
+        // Dropping the exchange aborts work still queued in the blocking pool.
+        // Already-running handlers retain their permits until they actually exit.
+        let mut handler = JoinSet::new();
+        handler.spawn_blocking(move || {
+            let _handler_permit = handler_permit;
+            runtime
+                .blocking_lock()
+                .validate_connection(context.player_id, context.connection_epoch)
+                .map_err(|error| error.to_string())?;
+            // External work must not hold the authoritative runtime lock. Handlers
+            // still use the epoch to fence external effects committed after dispatch.
+            Ok(control.handle(context, &payload))
+        });
+        handler
+            .join_next()
+            .await
+            .ok_or_else(|| "reliable-control handler was not spawned".to_owned())?
+            .map_err(|error| format!("reliable-control handler task failed: {error}"))?
+    }
 }
 
 #[cfg(test)]
@@ -73,17 +89,17 @@ mod tests {
         let runtime = Arc::new(Mutex::new(runtime));
         let control = Arc::new(CountingControl::default());
         let capacity = Arc::new(Semaphore::new(0));
-        let pending = dispatch_control(
-            Arc::clone(&runtime),
-            ControlContext {
+        let pending = ControlDispatch {
+            runtime: Arc::clone(&runtime),
+            context: ControlContext {
                 player_id: lease.player_id,
                 connection_epoch: lease.connection_epoch,
             },
-            control.clone(),
-            Arc::clone(&capacity),
-            b"old request".to_vec(),
-            None,
-        );
+            control: control.clone(),
+            handlers: Arc::clone(&capacity),
+            measurements: None,
+        }
+        .handle(b"old request".to_vec());
         tokio::pin!(pending);
         std::future::poll_fn(|cx| {
             assert!(std::future::Future::poll(pending.as_mut(), cx).is_pending());
@@ -108,17 +124,17 @@ mod tests {
         );
         assert_eq!(control.0.load(std::sync::atomic::Ordering::SeqCst), 0);
 
-        let response = dispatch_control(
+        let response = ControlDispatch {
             runtime,
-            ControlContext {
+            context: ControlContext {
                 player_id: replacement.player_id,
                 connection_epoch: replacement.connection_epoch,
             },
-            control.clone(),
-            capacity,
-            b"current request".to_vec(),
-            None,
-        )
+            control: control.clone(),
+            handlers: capacity,
+            measurements: None,
+        }
+        .handle(b"current request".to_vec())
         .await
         .unwrap()
         .unwrap();
@@ -143,17 +159,17 @@ mod tests {
             let control = Arc::new(CountingControl::default());
             let capacity = Arc::new(Semaphore::new(1));
             {
-                let pending = dispatch_control(
-                    Arc::new(Mutex::new(runtime)),
-                    ControlContext {
+                let pending = ControlDispatch {
+                    runtime: Arc::new(Mutex::new(runtime)),
+                    context: ControlContext {
                         player_id: lease.player_id,
                         connection_epoch: lease.connection_epoch,
                     },
-                    control.clone(),
-                    Arc::clone(&capacity),
-                    vec![],
-                    None,
-                );
+                    control: control.clone(),
+                    handlers: Arc::clone(&capacity),
+                    measurements: None,
+                }
+                .handle(vec![]);
                 tokio::pin!(pending);
                 std::future::poll_fn(|cx| {
                     assert!(std::future::Future::poll(pending.as_mut(), cx).is_pending());
@@ -210,20 +226,20 @@ mod tests {
         let (entered, started) = tokio::sync::oneshot::channel();
         let (release, held) = tokio::sync::oneshot::channel();
         {
-            let pending = dispatch_control(
-                Arc::clone(&runtime),
-                ControlContext {
+            let pending = ControlDispatch {
+                runtime: Arc::clone(&runtime),
+                context: ControlContext {
                     player_id: lease.player_id,
                     connection_epoch: lease.connection_epoch,
                 },
-                Arc::new(BlockingControl {
+                control: Arc::new(BlockingControl {
                     entered: std::sync::Mutex::new(Some(entered)),
                     release: std::sync::Mutex::new(Some(held)),
                 }),
-                Arc::clone(&capacity),
-                vec![],
-                None,
-            );
+                handlers: Arc::clone(&capacity),
+                measurements: None,
+            }
+            .handle(vec![]);
             tokio::pin!(pending);
             std::future::poll_fn(|cx| {
                 assert!(std::future::Future::poll(pending.as_mut(), cx).is_pending());

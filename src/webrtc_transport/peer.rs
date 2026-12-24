@@ -236,3 +236,9 @@ pub(super) async fn send(channel: &Arc<dyn DataChannel>, bytes: &[u8]) -> Result
         .map_err(|_| WebRtcError("data channel send timed out"))??;
     Ok(())
 }
+
+/// Enqueues without waiting for buffer space, for work that must not hold up the peer.
+pub(super) async fn try_send(channel: &Arc<dyn DataChannel>, bytes: &[u8]) -> Result<()> {
+    channel.try_send(BytesMut::from(bytes)).await?;
+    Ok(())
+}

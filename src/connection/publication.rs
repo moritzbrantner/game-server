@@ -1,19 +1,59 @@
 //! What a tick publishes to connections, and the frame one connection may see of it.
 
-use crate::protocol::{SnapshotFrame, encode_snapshot};
+use crate::protocol::{PlayerId, SnapshotFrame, encode_snapshot};
 use crate::runtime::MatchRuntime;
-use crate::runtime_measurements::{RuntimeMeasurements, RuntimeTiming};
+use crate::runtime_measurements::{
+    RuntimeCounter, RuntimeMeasurements, RuntimeQueue, RuntimeTiming,
+};
 use crate::session::SessionLease;
 use crate::simulation::{GameSimulation, SimulationSnapshot, SnapshotScope};
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::sync::Arc;
+use tokio::sync::broadcast;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum SnapshotPublication {
     Shared(Arc<[u8]>),
     PlayerScoped,
-    CommittedPlayers(BTreeMap<crate::PlayerId, Arc<[u8]>>),
+    CommittedPlayers(BTreeMap<PlayerId, Arc<[u8]>>),
+}
+
+impl SnapshotPublication {
+    /// Whether `player` has a frame here. A committed publication carries none for a player
+    /// admitted after its batch was captured; that connection waits for the next one.
+    pub(crate) fn includes(&self, player: PlayerId) -> bool {
+        match self {
+            Self::Shared(_) | Self::PlayerScoped => true,
+            Self::CommittedPlayers(frames) => frames.contains_key(&player),
+        }
+    }
+}
+
+/// Waits for the next publication, `None` once their source is gone. Publications a slow
+/// connection missed are counted and skipped.
+pub(crate) async fn next_publication(
+    publications: &mut broadcast::Receiver<SnapshotPublication>,
+    measurements: Option<&RuntimeMeasurements>,
+) -> Option<SnapshotPublication> {
+    loop {
+        let received = publications.recv().await;
+        if let Some(measurements) = measurements {
+            measurements.record_depth(
+                RuntimeQueue::SnapshotPublications,
+                publications.len() as u64,
+            );
+        }
+        match received {
+            Ok(publication) => return Some(publication),
+            Err(broadcast::error::RecvError::Lagged(count)) => {
+                if let Some(measurements) = measurements {
+                    measurements.increment(RuntimeCounter::LaggedPublications, count);
+                }
+            }
+            Err(broadcast::error::RecvError::Closed) => return None,
+        }
+    }
 }
 
 pub(crate) fn snapshot_publication(
@@ -31,7 +71,7 @@ pub(crate) fn snapshot_publication(
 pub(crate) fn committed_snapshot_publication<S: GameSimulation>(
     runtime: &MatchRuntime<S>,
     snapshot: SimulationSnapshot,
-    players: impl Iterator<Item = crate::PlayerId>,
+    players: impl Iterator<Item = PlayerId>,
     mut remaining_bytes: usize,
 ) -> Result<SnapshotPublication, String> {
     if runtime.snapshot_scope() == SnapshotScope::Shared {
@@ -103,7 +143,6 @@ mod tests {
     use crate::protocol::RECONNECT_TOKEN_BYTES;
     use crate::session::ReconnectToken;
     use crate::world::DemoSimulation;
-    use tokio::sync::broadcast;
 
     #[test]
     fn player_scoped_publication_never_broadcasts_canonical_payload() {

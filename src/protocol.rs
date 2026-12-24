@@ -33,7 +33,7 @@ pub const RELIABLE_COMMAND_ACK_BYTES: usize = 7;
 /// First bytes of a reliable command lane stream; control streams start with `GSCT`.
 pub(crate) const COMMAND_LANE_MAGIC: &[u8; 4] = b"GSCL";
 const COMMAND_KIND: u8 = 1;
-const COMMAND_REJECTION_KIND: u8 = 5;
+pub(crate) const COMMAND_REJECTION_KIND: u8 = 5;
 const RELIABLE_COMMAND_ACK_KIND: u8 = 6;
 const ACK_APPLIED: u8 = 1;
 const ACK_DUPLICATE: u8 = 2;

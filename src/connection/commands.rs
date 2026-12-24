@@ -1,6 +1,7 @@
-//! The reliable command lane (ADR 0008): ordered commands in, one ack each out.
+//! Commands from a client: what a datagram command's outcome means for its connection, and
+//! the reliable command lane (ADR 0008), ordered commands in and one ack each out.
 
-use super::{CLOSE_PROTOCOL, CLOSE_RUNTIME, STREAM_CLASS_BYTES};
+use super::{CLOSE_RUNTIME, Close, STREAM_CLASS_BYTES};
 use crate::protocol::{
     COMMAND_HEADER_BYTES, COMMAND_LANE_HEADER_BYTES, COMMAND_LANE_MAGIC, CommandLane,
     ReliableCommandAck, ReliableCommandOutcome, command_frame_payload_len, decode_command,
@@ -16,19 +17,20 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::Mutex;
 use tokio::time::Instant;
 
-/// Why a reliable command lane closed its connection.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) struct LaneFailure {
-    pub(crate) code: u32,
-    pub(crate) reason: String,
-}
-
-impl LaneFailure {
-    fn protocol(reason: impl Into<String>) -> Self {
-        Self {
-            code: CLOSE_PROTOCOL,
-            reason: reason.into(),
-        }
+/// The private rejection (ADR 0005) a datagram command's outcome owes its sender, if any.
+///
+/// Only an error ends the connection. A frozen runtime drops datagram commands: they are
+/// best-effort, and the client keeps sending its latest input.
+pub(crate) fn datagram_rejection(
+    outcome: Result<CommandOutcome, RuntimeError>,
+) -> Result<Option<Vec<u8>>, RuntimeError> {
+    match outcome {
+        Ok(_) | Err(RuntimeError::Frozen) => Ok(None),
+        Err(RuntimeError::Simulation(error)) => match error.command_rejection() {
+            Some(payload) => Ok(Some(payload.to_vec())),
+            None => Err(error.into()),
+        },
+        Err(error) => Err(error),
     }
 }
 
@@ -46,7 +48,7 @@ pub(crate) async fn run_command_lane<S, R, W>(
     lease: SessionLease,
     frame_timeout: Duration,
     measurements: Option<RuntimeMeasurements>,
-) -> Result<(), LaneFailure>
+) -> Result<(), Close>
 where
     S: GameSimulation,
     R: AsyncRead + Unpin,
@@ -72,7 +74,7 @@ pub(crate) async fn run_command_lane_with_authorization<S, R, W, A>(
     frame_timeout: Duration,
     measurements: Option<RuntimeMeasurements>,
     authorize: A,
-) -> Result<(), LaneFailure>
+) -> Result<(), Close>
 where
     S: GameSimulation,
     R: AsyncRead + Unpin,
@@ -88,22 +90,23 @@ where
     )
     .await?;
     decode_command_lane_header(&header)
-        .map_err(|error| LaneFailure::protocol(format!("reliable command lane header: {error}")))?;
+        .map_err(|error| Close::protocol(format!("reliable command lane header: {error}")))?;
 
     let mut frame = Vec::with_capacity(COMMAND_HEADER_BYTES);
     loop {
         frame.clear();
         frame.resize(COMMAND_HEADER_BYTES, 0);
         // Waiting for the next frame has no deadline; a quiet lane is normal.
-        let first = recv.read(&mut frame[..1]).await.map_err(|error| {
-            LaneFailure::protocol(format!("reliable command lane read: {error}"))
-        })?;
+        let first = recv
+            .read(&mut frame[..1])
+            .await
+            .map_err(|error| Close::protocol(format!("reliable command lane read: {error}")))?;
         if first == 0 {
             // For a WebTransport stream this is quinn's `poll_shutdown`, a local FIN
             // that does not wait for the peer's ACK (ADR-0009); acks already written
             // stay deliverable.
             send.shutdown().await.map_err(|error| {
-                LaneFailure::protocol(format!("reliable command lane finish: {error}"))
+                Close::protocol(format!("reliable command lane finish: {error}"))
             })?;
             return Ok(());
         }
@@ -111,18 +114,18 @@ where
         read_lane_bytes(&mut recv, &mut frame[1..], deadline).await?;
         let header: [u8; COMMAND_HEADER_BYTES] = frame[..COMMAND_HEADER_BYTES]
             .try_into()
-            .map_err(|_| LaneFailure::protocol("reliable command header size"))?;
+            .map_err(|_| Close::protocol("reliable command header size"))?;
         // Reject a bad header before waiting for, or buffering, its payload.
         let payload_len = command_frame_payload_len(&header)
-            .map_err(|error| LaneFailure::protocol(format!("reliable command frame: {error}")))?;
+            .map_err(|error| Close::protocol(format!("reliable command frame: {error}")))?;
         frame.resize(COMMAND_HEADER_BYTES + payload_len, 0);
         read_lane_bytes(&mut recv, &mut frame[COMMAND_HEADER_BYTES..], deadline).await?;
         let command = decode_command(&frame)
-            .map_err(|error| LaneFailure::protocol(format!("reliable command frame: {error}")))?;
+            .map_err(|error| Close::protocol(format!("reliable command frame: {error}")))?;
 
         let mut guard = runtime_measurements::lock(&runtime, measurements.as_ref()).await;
         if !authorize() {
-            return Err(LaneFailure::protocol("game admission revoked"));
+            return Err(Close::protocol("game admission revoked"));
         }
         let submitted = guard.submit_lane_command(
             lease.player_id,
@@ -143,21 +146,21 @@ where
             // Never acknowledge a command the frozen runtime did not decide. Closing
             // makes the client re-send it after reconnecting to the recovered match.
             Err(RuntimeError::Frozen) => {
-                return Err(LaneFailure {
+                return Err(Close {
                     code: CLOSE_RUNTIME,
                     reason: RuntimeError::Frozen.to_string(),
                 });
             }
-            Err(error) => return Err(LaneFailure::protocol(error.to_string())),
+            Err(error) => return Err(Close::protocol(error.to_string())),
         };
         let ack = encode_reliable_command_ack(ReliableCommandAck {
             sequence: command.sequence,
             outcome,
         })
-        .map_err(|error| LaneFailure::protocol(error.to_string()))?;
+        .map_err(|error| Close::protocol(error.to_string()))?;
         send.write_all(&ack)
             .await
-            .map_err(|error| LaneFailure::protocol(format!("reliable command ack: {error}")))?;
+            .map_err(|error| Close::protocol(format!("reliable command ack: {error}")))?;
     }
 }
 
@@ -165,20 +168,21 @@ async fn read_lane_bytes<R: AsyncRead + Unpin>(
     recv: &mut R,
     buffer: &mut [u8],
     deadline: Instant,
-) -> Result<(), LaneFailure> {
+) -> Result<(), Close> {
     if buffer.is_empty() {
         return Ok(());
     }
     tokio::time::timeout_at(deadline, recv.read_exact(buffer))
         .await
-        .map_err(|_| LaneFailure::protocol("reliable command frame timed out"))?
+        .map_err(|_| Close::protocol("reliable command frame timed out"))?
         .map(|_| ())
-        .map_err(|error| LaneFailure::protocol(format!("reliable command lane read: {error}")))
+        .map_err(|error| Close::protocol(format!("reliable command lane read: {error}")))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::connection::CLOSE_PROTOCOL;
     use crate::protocol::RECONNECT_TOKEN_BYTES;
     use crate::session::ReconnectToken;
     use crate::world::DemoSimulation;
@@ -205,7 +209,7 @@ mod tests {
     ) -> (
         tokio::io::DuplexStream,
         tokio::io::DuplexStream,
-        tokio::task::JoinHandle<Result<(), LaneFailure>>,
+        tokio::task::JoinHandle<Result<(), Close>>,
     ) {
         let (client_send, server_recv) = tokio::io::duplex(4096);
         let (server_send, client_recv) = tokio::io::duplex(ack_buffer);

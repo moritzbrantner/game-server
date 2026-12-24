@@ -1,7 +1,7 @@
 //! How a new or returning player gets a lease, and what an undelivered welcome undoes.
 
-use crate::protocol::RECONNECT_TOKEN_BYTES;
-use crate::runtime::MatchRuntime;
+use crate::protocol::{RECONNECT_TOKEN_BYTES, Welcome};
+use crate::runtime::{MatchRuntime, RuntimeError};
 use crate::session::{ReconnectToken, SessionLease};
 use crate::simulation::GameSimulation;
 use ring::rand::{SecureRandom, SystemRandom};
@@ -10,6 +10,37 @@ use ring::rand::{SecureRandom, SystemRandom};
 pub(crate) enum AdmissionRequest {
     New,
     Reconnect(ReconnectToken),
+}
+
+impl AdmissionRequest {
+    /// Asks the runtime for the lease. `replacement` becomes the player's reconnect token.
+    pub(crate) fn lease<S: GameSimulation>(
+        self,
+        runtime: &mut MatchRuntime<S>,
+        replacement: ReconnectToken,
+    ) -> Result<SessionLease, RuntimeError> {
+        match self {
+            Self::New => runtime.admit(replacement),
+            Self::Reconnect(previous) => runtime.reconnect(previous, replacement),
+        }
+    }
+}
+
+/// The first frame of an admitted connection.
+pub(crate) fn welcome<S: GameSimulation>(
+    runtime: &MatchRuntime<S>,
+    lease: SessionLease,
+) -> Result<Welcome, String> {
+    Ok(Welcome {
+        player_id: lease.player_id,
+        tick_hz: runtime.tick_hz(),
+        max_players: u16::try_from(runtime.max_players())
+            .map_err(|_| "player capacity exceeds wire limit")?,
+        current_tick: runtime.current_tick(),
+        connection_epoch: lease.connection_epoch,
+        reconnect_token: lease.reconnect_token.0,
+        reconnect_grace_ticks: lease.reconnect_grace_ticks,
+    })
 }
 
 pub(crate) fn generate_reconnect_token() -> Result<ReconnectToken, String> {

@@ -47,35 +47,56 @@ pub(super) enum SnapshotSendError {
     Unsendable(ProtocolError),
 }
 
-/// Snapshot delivery state of one connection.
+/// Ticks one connection was already sent. A connection sends at most one frame per tick and
+/// never an older tick after a newer one.
+///
+/// A player-scoped projection is built when the connection handles a
+/// publication, not when the tick is published. A connection that falls
+/// one publication behind therefore builds the current tick twice, with
+/// different bytes when a command was applied in between. Fragments are
+/// identified by tick, so sending both frames would mix their fragments
+/// on the client. Clients drop a frame that is not newer anyway.
+#[derive(Debug, Default)]
+pub(crate) struct SentTicks {
+    newest: Option<u64>,
+}
+
+impl SentTicks {
+    /// The tick of `frame` if it is newer than everything sent so far.
+    pub(crate) fn newer(&self, frame: &[u8]) -> Result<Option<u64>, ProtocolError> {
+        let tick = snapshot_frame_tick(frame)?;
+        Ok((self.newest.is_none_or(|newest| tick > newest)).then_some(tick))
+    }
+
+    /// Call once the frame of a [`newer`](Self::newer) tick started to be sent.
+    pub(crate) fn record(&mut self, tick: u64) {
+        self.newest = Some(tick);
+    }
+}
+
+/// Snapshot delivery state of one WebTransport connection.
 #[derive(Debug, Default)]
 pub(super) struct SnapshotSender {
-    /// Tick of the newest frame this connection started to send.
-    newest_sent_tick: Option<u64>,
+    sent: SentTicks,
 }
 
 impl SnapshotSender {
-    /// Sends `frame` unless this connection already sent a frame for its tick
-    /// or a newer one.
-    ///
-    /// A player-scoped projection is built when the connection handles a
-    /// publication, not when the tick is published. A connection that falls
-    /// one publication behind therefore builds the current tick twice, with
-    /// different bytes when a command was applied in between. Fragments are
-    /// identified by tick, so sending both frames would mix their fragments
-    /// on the client. Clients drop a frame that is not newer anyway.
+    /// Sends `frame` unless [`SentTicks`] rules it out.
     pub(super) fn send(
         &mut self,
         path: &impl DatagramPath,
         frame: &[u8],
         measurements: Option<&RuntimeMeasurements>,
     ) -> Result<SnapshotDelivery, SnapshotSendError> {
-        let tick = snapshot_frame_tick(frame).map_err(SnapshotSendError::Unsendable)?;
-        if self.newest_sent_tick.is_some_and(|newest| tick <= newest) {
+        let Some(tick) = self
+            .sent
+            .newer(frame)
+            .map_err(SnapshotSendError::Unsendable)?
+        else {
             return Ok(SnapshotDelivery::NotNewer);
-        }
+        };
         let delivery = send_snapshot(path, frame, measurements)?;
-        self.newest_sent_tick = Some(tick);
+        self.sent.record(tick);
         Ok(delivery)
     }
 }

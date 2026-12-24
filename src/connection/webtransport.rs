@@ -1,34 +1,39 @@
 //! One WebTransport session from accepted request to close.
 
-use super::admission::{AdmissionRequest, generate_reconnect_token, rollback_failed_welcome};
-use super::command_lane::run_command_lane;
-use super::control_dispatch::dispatch_control;
-use super::publication::{SnapshotPublication, snapshot_for_connection};
+use super::admission::{
+    AdmissionRequest, generate_reconnect_token, rollback_failed_welcome, welcome,
+};
+use super::commands::{datagram_rejection, run_command_lane};
+use super::control_dispatch::ControlDispatch;
+use super::publication::{SnapshotPublication, next_publication, snapshot_for_connection};
 use super::snapshot_sender::{SnapshotDelivery, SnapshotSendError, SnapshotSender};
 use super::{
-    CLOSE_DATAGRAM, CLOSE_PROTOCOL, CLOSE_RUNTIME, CLOSE_SERVER, COMMAND_LANE_FRAME_TIMEOUT,
-    CONTROL_STREAM_TIMEOUT, ConnectionState, STREAM_CLASS_BYTES,
+    CLOSE_DATAGRAM, CLOSE_RUNTIME, CLOSE_SERVER, COMMAND_LANE_FRAME_TIMEOUT,
+    CONTROL_EXCHANGE_TIMEOUT, Close, ConnectionState, STREAM_CLASS_BYTES,
 };
 use crate::control::{
-    CONTROL_HEADER_BYTES, ControlContext, ControlService, MAX_CONTROL_PAYLOAD_BYTES,
-    decode_control_request, encode_control_response,
+    CONTROL_HEADER_BYTES, MAX_CONTROL_PAYLOAD_BYTES, decode_control_request,
+    encode_control_response,
 };
 use crate::protocol::{
-    COMMAND_LANE_MAGIC, MAX_COMMAND_LANES_PER_CONNECTION, Welcome, decode_command,
-    encode_command_rejection, encode_welcome,
+    COMMAND_LANE_MAGIC, MAX_COMMAND_LANES_PER_CONNECTION, decode_command, encode_command_rejection,
+    encode_welcome,
 };
-use crate::runtime::{MatchRuntime, RuntimeError};
-use crate::runtime_measurements::{RuntimeCounter, RuntimeMeasurements, RuntimeQueue};
+use crate::runtime::RuntimeError;
+use crate::runtime_measurements::RuntimeCounter;
 use crate::session::SessionLease;
 use crate::simulation::GameSimulation;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::{Mutex, Semaphore, broadcast};
+use tokio::sync::{Semaphore, broadcast};
 use tokio::task::JoinSet;
 use tokio::time::Instant;
 use wtransport::{Connection, RecvStream, SendStream, VarInt};
 
 const WELCOME_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
+/// One rejection is in flight per connection, so a client that does not read its rejections
+/// cannot hold the connection's work for longer than this.
+const COMMAND_REJECTION_TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_CONCURRENT_CONTROL_STREAMS: usize = 4;
 /// Client-opened bidirectional streams waiting for their first four bytes.
 const MAX_PENDING_STREAM_CLASSIFICATIONS: usize = 4;
@@ -66,12 +71,7 @@ pub(crate) async fn handle_connection<S: GameSimulation>(
     }
     let lease = {
         let mut runtime = state.lock_runtime().await;
-        match admission {
-            AdmissionRequest::New => runtime.admit(replacement_token),
-            AdmissionRequest::Reconnect(previous_token) => {
-                runtime.reconnect(previous_token, replacement_token)
-            }
-        }
+        admission.lease(&mut runtime, replacement_token)
     };
     drop(admission_guard);
     let lease = match lease {
@@ -94,12 +94,12 @@ pub(crate) async fn handle_connection<S: GameSimulation>(
         return Ok(());
     }
 
-    let result = run_established_connection(&connection, lease, &state, &mut shutdown).await;
+    serve_established(&connection, lease, &state, &mut shutdown).await;
     state
         .lock_runtime()
         .await
         .disconnect(lease.player_id, lease.connection_epoch);
-    result
+    Ok(())
 }
 
 async fn send_welcome<S: GameSimulation>(
@@ -108,24 +108,11 @@ async fn send_welcome<S: GameSimulation>(
     state: &ConnectionState<S>,
     shutdown: &mut broadcast::Receiver<()>,
 ) -> Result<(), String> {
-    let (tick_hz, max_players, current_tick) = {
+    let welcome = {
         let runtime = state.lock_runtime().await;
-        (
-            runtime.tick_hz(),
-            u16::try_from(runtime.max_players())
-                .map_err(|_| "player capacity exceeds wire limit")?,
-            runtime.current_tick(),
-        )
+        welcome(&runtime, lease)?
     };
-    let welcome = encode_welcome(Welcome {
-        player_id: lease.player_id,
-        tick_hz,
-        max_players,
-        current_tick,
-        connection_epoch: lease.connection_epoch,
-        reconnect_token: lease.reconnect_token.0,
-        reconnect_grace_ticks: lease.reconnect_grace_ticks,
-    });
+    let welcome = encode_welcome(welcome);
     let handshake = async {
         let opening = connection
             .open_uni()
@@ -175,209 +162,203 @@ fn finish_locally(stream: &mut SendStream) -> Result<(), String> {
         .map_err(|_| "stream was already finished or reset".to_owned())
 }
 
-async fn run_established_connection<S: GameSimulation>(
+/// Runs an admitted connection until the peer leaves or the server closes it.
+async fn serve_established<S: GameSimulation>(
     connection: &Connection,
     lease: SessionLease,
     state: &ConnectionState<S>,
     shutdown: &mut broadcast::Receiver<()>,
-) -> Result<(), String> {
-    let mut snapshots = state.snapshots.subscribe();
-    let mut snapshot_sender = SnapshotSender::default();
-    let control_permits = Arc::new(Semaphore::new(MAX_CONCURRENT_CONTROL_STREAMS));
-    let classification_permits = Arc::new(Semaphore::new(MAX_PENDING_STREAM_CLASSIFICATIONS));
+) {
+    let mut established = EstablishedConnection {
+        connection,
+        lease,
+        state,
+        snapshot_sender: SnapshotSender::default(),
+        control_permits: Arc::new(Semaphore::new(MAX_CONCURRENT_CONTROL_STREAMS)),
+        classification_permits: Arc::new(Semaphore::new(MAX_PENDING_STREAM_CLASSIFICATIONS)),
+        stream_tasks: JoinSet::new(),
+        lane_tasks: JoinSet::new(),
+        lanes_opened: 0,
+    };
+    if let Err(end) = established.run(shutdown).await {
+        close(connection, end.code, &end.reason);
+    }
+}
+
+struct EstablishedConnection<'a, S> {
+    connection: &'a Connection,
+    lease: SessionLease,
+    state: &'a ConnectionState<S>,
+    snapshot_sender: SnapshotSender,
+    control_permits: Arc<Semaphore>,
+    classification_permits: Arc<Semaphore>,
     // Dropping these sets when the connection ends aborts every stream task,
     // including a lane stalled on a read or on an ack the client never reads.
-    let mut stream_tasks = JoinSet::new();
-    let mut lane_tasks = JoinSet::new();
-    let mut lanes_opened = 0_usize;
-    loop {
-        tokio::select! {
-            datagram = connection.receive_datagram() => {
-                match datagram {
-                    Ok(datagram) => match decode_command(datagram.as_ref()) {
-                        Ok(command) => {
-                            let outcome = {
-                                let mut runtime = state.lock_runtime().await;
-                                runtime.submit_command(lease.player_id, lease.connection_epoch, command.sequence, &command.payload)
-                            };
-                            match outcome {
-                                Ok(_) | Err(RuntimeError::Frozen) => {}
-                                Err(RuntimeError::Simulation(error)) if error.command_rejection().is_some() => {
-                                    if let Some(payload) = error.command_rejection()
-                                        && send_command_rejection(connection, command.sequence, payload, shutdown).await.is_err()
-                                    {
-                                        close(connection, CLOSE_PROTOCOL, "command rejection delivery failed");
-                                        return Ok(());
-                                    }
-                                }
-                                Err(error) => {
-                                    close(connection, CLOSE_PROTOCOL, &error.to_string());
-                                    return Ok(());
-                                }
-                            }
-                        }
-                        Err(error) => {
-                            close(connection, CLOSE_PROTOCOL, &error.to_string());
-                            return Ok(());
-                        }
-                    },
+    stream_tasks: JoinSet<ClientStream>,
+    lane_tasks: JoinSet<Result<(), Close>>,
+    lanes_opened: usize,
+}
+
+impl<S: GameSimulation> EstablishedConnection<'_, S> {
+    /// Returns once the peer is gone, or with the reason to close the connection.
+    async fn run(&mut self, shutdown: &mut broadcast::Receiver<()>) -> Result<(), Close> {
+        let mut snapshots = self.state.snapshots.subscribe();
+        loop {
+            tokio::select! {
+                datagram = self.connection.receive_datagram() => match datagram {
+                    Ok(datagram) => self.submit_datagram(&datagram, shutdown).await?,
                     Err(_) => return Ok(()),
-                }
-            }
-            stream = connection.accept_bi() => {
-                let (send_stream, recv_stream) = match stream {
-                    Ok(streams) => streams,
+                },
+                stream = self.connection.accept_bi() => match stream {
+                    Ok((send_stream, recv_stream)) => self.open_stream(send_stream, recv_stream),
                     Err(_) => return Ok(()),
-                };
-                // Classification takes neither a control permit nor the runtime lock.
-                let classification = match Arc::clone(&classification_permits).try_acquire_owned() {
-                    Ok(permit) => permit,
-                    Err(_) => {
-                        // Until classified, a stream is a control stream as far as clients can tell.
-                        eprintln!("reliable control stream rejected: concurrency limit reached before classification");
-                        continue;
-                    }
-                };
-                // The control deadline starts at accept, exactly as before classification existed.
-                let deadline = Instant::now() + CONTROL_STREAM_TIMEOUT;
-                let control_permits = Arc::clone(&control_permits);
-                let runtime = Arc::clone(&state.runtime);
-                let control = Arc::clone(&state.control);
-                let control_handlers = Arc::clone(&state.control_handlers);
-                let measurements = state.measurements.clone();
-                let context = ControlContext {
-                    player_id: lease.player_id,
-                    connection_epoch: lease.connection_epoch,
-                };
-                stream_tasks.spawn(async move {
-                    let mut recv_stream = recv_stream;
-                    let prefix = classify_stream(&mut recv_stream, deadline).await;
-                    drop(classification);
-                    let prefix = match prefix {
-                        Ok(prefix) => prefix,
-                        Err(error) => return ClientStream::Control(Err(error)),
-                    };
-                    if &prefix == COMMAND_LANE_MAGIC {
-                        return ClientStream::CommandLane(send_stream, recv_stream);
-                    }
-                    let Ok(_permit) = control_permits.try_acquire_owned() else {
-                        return ClientStream::Control(Err(
-                            "reliable control stream rejected: concurrency limit reached".to_owned(),
-                        ));
-                    };
-                    ClientStream::Control(
-                        run_control_stream(
-                            send_stream,
-                            recv_stream,
-                            prefix,
-                            deadline,
-                            context,
-                            runtime,
-                            control,
-                            control_handlers,
-                            measurements,
-                        )
-                        .await,
-                    )
-                });
-            }
-            completed = stream_tasks.join_next(), if !stream_tasks.is_empty() => {
-                match completed {
-                    Some(Ok(ClientStream::CommandLane(send_stream, recv_stream))) => {
-                        if lanes_opened >= MAX_COMMAND_LANES_PER_CONNECTION {
-                            close(connection, CLOSE_PROTOCOL, "only one reliable command lane is allowed per connection");
-                            return Ok(());
+                },
+                completed = self.stream_tasks.join_next(), if !self.stream_tasks.is_empty() => {
+                    match completed {
+                        Some(Ok(ClientStream::CommandLane(send_stream, recv_stream))) => {
+                            self.start_command_lane(send_stream, recv_stream)?;
                         }
-                        lanes_opened += 1;
-                        lane_tasks.spawn(run_command_lane(
-                            recv_stream,
-                            send_stream,
-                            Arc::clone(&state.runtime),
-                            lease,
-                            COMMAND_LANE_FRAME_TIMEOUT,
-                            state.measurements.clone(),
-                        ));
+                        Some(Ok(ClientStream::Control(Ok(())))) | None => {}
+                        Some(Ok(ClientStream::Control(Err(error)))) => {
+                            eprintln!("reliable control stream failed: {error}");
+                        }
+                        Some(Err(error)) => eprintln!("reliable control task failed: {error}"),
                     }
-                    Some(Ok(ClientStream::Control(Ok(())))) | None => {}
-                    Some(Ok(ClientStream::Control(Err(error)))) => eprintln!("reliable control stream failed: {error}"),
-                    Some(Err(error)) => eprintln!("reliable control task failed: {error}"),
                 }
-            }
-            lane = lane_tasks.join_next(), if !lane_tasks.is_empty() => {
-                match lane {
+                lane = self.lane_tasks.join_next(), if !self.lane_tasks.is_empty() => match lane {
                     // A FIN at a frame boundary ends the lane, not the connection.
-                    Some(Ok(Ok(()))) | None => {}
-                    Some(Ok(Err(failure))) => {
-                        close(connection, failure.code, &failure.reason);
-                        return Ok(());
-                    }
+                    Some(Ok(ended)) => ended?,
                     Some(Err(error)) => {
-                        close(connection, CLOSE_RUNTIME, &format!("reliable command lane task failed: {error}"));
-                        return Ok(());
+                        let reason = format!("reliable command lane task failed: {error}");
+                        return Err(Close::new(CLOSE_RUNTIME, reason));
+                    }
+                    None => {}
+                },
+                publication = next_publication(&mut snapshots, self.state.measurements.as_ref()) => {
+                    match publication {
+                        Some(publication) => self.send_snapshot(&publication).await?,
+                        None => return Err(Close::new(CLOSE_SERVER, "snapshot source closed")),
                     }
                 }
-            }
-            snapshot = snapshots.recv() => {
-                if let Some(measurements) = &state.measurements {
-                    measurements.record_depth(RuntimeQueue::SnapshotPublications, snapshots.len() as u64);
+                _ = shutdown.recv() => {
+                    return Err(Close::new(CLOSE_SERVER, "server shutting down"));
                 }
-                match snapshot {
-                    Ok(publication) => {
-                        let runtime = state.lock_runtime().await;
-                        if let SnapshotPublication::CommittedPlayers(frames) = &publication
-                            && !frames.contains_key(&lease.player_id)
-                        {
-                            if let Err(error) = runtime.validate_connection(lease.player_id, lease.connection_epoch) {
-                                close(connection, CLOSE_RUNTIME, &error.to_string());
-                                return Ok(());
-                            }
-                            continue;
-                        }
-                        let snapshot = match snapshot_for_connection(&runtime, lease, &publication) {
-                            Ok(snapshot) => snapshot,
-                            Err(error) => {
-                                close(connection, CLOSE_RUNTIME, &error);
-                                return Ok(());
-                            }
-                        };
-                        let delivery = snapshot_sender.send(connection, &snapshot, state.measurements.as_ref());
-                        if let Some(measurements) = &state.measurements
-                            && matches!(delivery, Ok(SnapshotDelivery::Abandoned) | Err(_))
-                        {
-                            measurements.increment(RuntimeCounter::DroppedSnapshotEnqueues, 1);
-                        }
-                        match delivery {
-                            Ok(_) => {}
-                            Err(SnapshotSendError::DatagramsUnavailable) => {
-                                close(connection, CLOSE_DATAGRAM, "WebTransport datagrams are required");
-                                return Ok(());
-                            }
-                            Err(SnapshotSendError::Unsendable(error)) => {
-                                close(
-                                    connection,
-                                    CLOSE_DATAGRAM,
-                                    &format!("snapshot exceeds datagram budget: {error}"),
-                                );
-                                return Ok(());
-                            }
-                        }
-                    }
-                    Err(broadcast::error::RecvError::Lagged(count)) => {
-                        if let Some(measurements) = &state.measurements {
-                            measurements.increment(RuntimeCounter::LaggedPublications, count);
-                        }
-                    }
-                    Err(broadcast::error::RecvError::Closed) => {
-                        close(connection, CLOSE_SERVER, "snapshot source closed");
-                        return Ok(());
-                    }
-                }
+                _ = self.connection.closed() => return Ok(()),
             }
-            _ = shutdown.recv() => {
-                close(connection, CLOSE_SERVER, "server shutting down");
-                return Ok(());
+        }
+    }
+
+    async fn submit_datagram(
+        &self,
+        datagram: &[u8],
+        shutdown: &mut broadcast::Receiver<()>,
+    ) -> Result<(), Close> {
+        let command = decode_command(datagram).map_err(Close::protocol)?;
+        let outcome = {
+            let mut runtime = self.state.lock_runtime().await;
+            runtime.submit_command(
+                self.lease.player_id,
+                self.lease.connection_epoch,
+                command.sequence,
+                &command.payload,
+            )
+        };
+        let Some(payload) = datagram_rejection(outcome).map_err(Close::protocol)? else {
+            return Ok(());
+        };
+        send_command_rejection(self.connection, command.sequence, &payload, shutdown)
+            .await
+            .map_err(|_| Close::protocol("command rejection delivery failed"))
+    }
+
+    /// Classifies a client-opened stream in its own task and serves it there if it is a
+    /// control stream.
+    fn open_stream(&mut self, send_stream: SendStream, mut recv_stream: RecvStream) {
+        // Classification takes neither a control permit nor the runtime lock.
+        let Ok(classification) = Arc::clone(&self.classification_permits).try_acquire_owned()
+        else {
+            // Until classified, a stream is a control stream as far as clients can tell.
+            eprintln!(
+                "reliable control stream rejected: concurrency limit reached before classification"
+            );
+            return;
+        };
+        // The control deadline starts at accept, so classification counts against it.
+        let deadline = Instant::now() + CONTROL_EXCHANGE_TIMEOUT;
+        let control_permits = Arc::clone(&self.control_permits);
+        let dispatch = self.state.control_dispatch(self.lease);
+        self.stream_tasks.spawn(async move {
+            let prefix = classify_stream(&mut recv_stream, deadline).await;
+            drop(classification);
+            let prefix = match prefix {
+                Ok(prefix) => prefix,
+                Err(error) => return ClientStream::Control(Err(error)),
+            };
+            if &prefix == COMMAND_LANE_MAGIC {
+                return ClientStream::CommandLane(send_stream, recv_stream);
             }
-            _ = connection.closed() => return Ok(()),
+            let Ok(_permit) = control_permits.try_acquire_owned() else {
+                return ClientStream::Control(Err(
+                    "reliable control stream rejected: concurrency limit reached".to_owned(),
+                ));
+            };
+            ClientStream::Control(
+                run_control_stream(send_stream, recv_stream, prefix, deadline, dispatch).await,
+            )
+        });
+    }
+
+    fn start_command_lane(
+        &mut self,
+        send_stream: SendStream,
+        recv_stream: RecvStream,
+    ) -> Result<(), Close> {
+        if self.lanes_opened >= MAX_COMMAND_LANES_PER_CONNECTION {
+            return Err(Close::protocol(
+                "only one reliable command lane is allowed per connection",
+            ));
+        }
+        self.lanes_opened += 1;
+        self.lane_tasks.spawn(run_command_lane(
+            recv_stream,
+            send_stream,
+            Arc::clone(&self.state.runtime),
+            self.lease,
+            COMMAND_LANE_FRAME_TIMEOUT,
+            self.state.measurements.clone(),
+        ));
+        Ok(())
+    }
+
+    async fn send_snapshot(&mut self, publication: &SnapshotPublication) -> Result<(), Close> {
+        // Held until the datagrams are enqueued, so a replaced connection cannot send.
+        let runtime = self.state.lock_runtime().await;
+        if !publication.includes(self.lease.player_id) {
+            return runtime
+                .validate_connection(self.lease.player_id, self.lease.connection_epoch)
+                .map_err(|error| Close::new(CLOSE_RUNTIME, error));
+        }
+        let snapshot = snapshot_for_connection(&runtime, self.lease, publication)
+            .map_err(|error| Close::new(CLOSE_RUNTIME, error))?;
+        let measurements = self.state.measurements.as_ref();
+        let delivery = self
+            .snapshot_sender
+            .send(self.connection, &snapshot, measurements);
+        if let Some(measurements) = measurements
+            && matches!(delivery, Ok(SnapshotDelivery::Abandoned) | Err(_))
+        {
+            measurements.increment(RuntimeCounter::DroppedSnapshotEnqueues, 1);
+        }
+        match delivery {
+            Ok(_) => Ok(()),
+            Err(SnapshotSendError::DatagramsUnavailable) => Err(Close::new(
+                CLOSE_DATAGRAM,
+                "WebTransport datagrams are required",
+            )),
+            Err(SnapshotSendError::Unsendable(error)) => Err(Close::new(
+                CLOSE_DATAGRAM,
+                format!("snapshot exceeds datagram budget: {error}"),
+            )),
         }
     }
 }
@@ -401,9 +382,8 @@ async fn send_command_rejection(
             .map_err(|error| error.to_string())?;
         finish_locally(&mut stream)
     };
-    // One rejection is in flight per connection; a non-reading client cannot retain work indefinitely.
     tokio::select! {
-        result = tokio::time::timeout(Duration::from_secs(2), delivery) => result.map_err(|_| "command rejection delivery timed out".to_owned())?,
+        result = tokio::time::timeout(COMMAND_REJECTION_TIMEOUT, delivery) => result.map_err(|_| "command rejection delivery timed out".to_owned())?,
         _ = shutdown.recv() => Err("server stopped during command rejection".to_owned()),
         _ = connection.closed() => Err("connection ended during command rejection".to_owned()),
     }
@@ -430,17 +410,12 @@ async fn classify_stream(
     Ok(prefix)
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn run_control_stream<S: GameSimulation>(
     mut send_stream: SendStream,
     mut recv_stream: RecvStream,
     prefix: [u8; STREAM_CLASS_BYTES],
     deadline: Instant,
-    context: ControlContext,
-    runtime: Arc<Mutex<MatchRuntime<S>>>,
-    control: Arc<dyn ControlService>,
-    control_handlers: Arc<Semaphore>,
-    measurements: Option<RuntimeMeasurements>,
+    dispatch: ControlDispatch<S>,
 ) -> Result<(), String> {
     let exchange = async {
         let mut header = [0_u8; CONTROL_HEADER_BYTES];
@@ -480,15 +455,7 @@ async fn run_control_stream<S: GameSimulation>(
             }
         }
 
-        let handled = dispatch_control(
-            runtime,
-            context,
-            control,
-            control_handlers,
-            request.payload,
-            measurements.as_ref(),
-        )
-        .await?;
+        let handled = dispatch.handle(request.payload).await?;
         let response = match handled {
             Ok(payload) => match encode_control_response(true, &payload) {
                 Ok(response) => response,
@@ -523,8 +490,10 @@ fn close(connection: &Connection, code: u32, reason: &str) {
 mod tests {
     use super::*;
     use crate::connection::{SNAPSHOT_CHANNEL_DEPTH, snapshot_publication};
+    use crate::runtime::MatchRuntime;
     use crate::simulation::{SimulationSnapshot, SnapshotScope};
     use crate::world::DemoSimulation;
+    use tokio::sync::Mutex;
 
     const LARGE_PROJECTION_BYTES: usize = 12_000;
     fn large_projection(player_id: crate::PlayerId, tick: u64) -> Vec<u8> {

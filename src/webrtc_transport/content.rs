@@ -1,5 +1,8 @@
-use super::{WebRtcError, peer};
-use crate::{ControlContext, ControlServiceError, MatchId};
+use super::session::Authorize;
+use super::{Result, WebRtcError, peer};
+use crate::{
+    ControlContext, ControlServiceError, GameSimulation, MatchId, MatchRuntime, SessionLease,
+};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::{
@@ -7,10 +10,18 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
 };
 use std::time::Duration;
+use tokio::sync::{Mutex, Semaphore};
+use tokio::time::timeout;
 use webrtc::{data_channel::DataChannel, peer_connection::PeerConnection};
 
 /// Maximum opaque request or response payload. Games own manifests and chunk offsets.
 pub const MAX_CONTENT_BYTES: usize = 16 * 1024;
+/// Bounds one content exchange on both ends.
+const CONTENT_EXCHANGE_TIMEOUT: Duration = Duration::from_secs(5);
+/// Content handlers one host runs at a time, over all its peers.
+pub(super) const MAX_CONCURRENT_CONTENT_REQUESTS: usize = 4;
+/// Wait before each lookup, so paced chunks leave room for gameplay traffic.
+const CONTENT_PACE: Duration = Duration::from_millis(10);
 pub type WebRtcContentFuture<'a> =
     Pin<Box<dyn Future<Output = std::result::Result<Vec<u8>, ControlServiceError>> + Send + 'a>>;
 
@@ -83,7 +94,7 @@ impl WebRtcContentClient {
         if !self.usable.swap(false, Ordering::AcqRel) {
             return Err(WebRtcError("content lane busy or canceled").into());
         }
-        let result = tokio::time::timeout(Duration::from_secs(5), async {
+        let result = timeout(CONTENT_EXCHANGE_TIMEOUT, async {
             peer::opened(&self.channel).await?;
             peer::send(&self.channel, payload).await?;
             let response = peer::receive(&self.channel, MAX_CONTENT_BYTES + 1).await?;
@@ -106,9 +117,64 @@ impl WebRtcContentClient {
     }
 }
 
+/// One peer's content requests, bound to the service and the participant they come from.
 pub(super) struct ContentBinding {
-    pub service: Arc<dyn WebRtcContentService>,
-    pub participant: String,
-    pub match_id: MatchId,
-    pub permits: Arc<tokio::sync::Semaphore>,
+    pub(super) service: Arc<dyn WebRtcContentService>,
+    pub(super) participant: String,
+    pub(super) match_id: MatchId,
+    pub(super) permits: Arc<Semaphore>,
+}
+
+impl ContentBinding {
+    /// The response frame: byte 1 and the payload, or byte 0 for a refusal.
+    ///
+    /// One active operation per peer; [`MAX_CONCURRENT_CONTENT_REQUESTS`] across the host. No
+    /// queued external jobs: a saturated host refuses.
+    pub(super) async fn answer<S: GameSimulation>(
+        self: Arc<Self>,
+        runtime: Arc<Mutex<MatchRuntime<S>>>,
+        lease: SessionLease,
+        authorize: Authorize,
+        request: Vec<u8>,
+    ) -> Result<Vec<u8>> {
+        timeout(CONTENT_EXCHANGE_TIMEOUT, async {
+            let Ok(_permit) = self.permits.try_acquire() else {
+                return Ok(vec![0]);
+            };
+            tokio::time::sleep(CONTENT_PACE).await;
+            require_access(&*runtime.lock().await, lease, &authorize)?;
+            let context = ControlContext {
+                player_id: lease.player_id,
+                connection_epoch: lease.connection_epoch,
+            };
+            let result = self
+                .service
+                .handle(&self.participant, &self.match_id, context, &request)
+                .await;
+            let mut response = vec![u8::from(result.is_ok())];
+            if let Ok(payload) = result {
+                if payload.len() > MAX_CONTENT_BYTES {
+                    return Err(WebRtcError("content response exceeds limit"));
+                }
+                response.extend_from_slice(&payload);
+            }
+            Ok(response)
+        })
+        .await
+        .map_err(|_| WebRtcError("content service timed out"))?
+    }
+}
+
+/// Content needs a current authorization, a match that is not draining and a live connection.
+pub(super) fn require_access<S: GameSimulation>(
+    runtime: &MatchRuntime<S>,
+    lease: SessionLease,
+    authorize: &Authorize,
+) -> Result<()> {
+    if !authorize() || runtime.is_draining() {
+        return Err(WebRtcError("content access revoked"));
+    }
+    runtime
+        .validate_connection(lease.player_id, lease.connection_epoch)
+        .map_err(|_| WebRtcError("content fencing refused"))
 }
