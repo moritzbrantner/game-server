@@ -17,25 +17,11 @@ pub mod protocol;
 pub mod reassembly;
 pub mod session;
 pub mod simulation;
-#[cfg(feature = "webrtc-transport")]
-pub mod webrtc_transport;
 pub mod world;
 
-// Native host: tokio, wtransport and ring.
+// One match: its runtime, recovery and replay, and the sessions connected to it.
 #[cfg(feature = "transport")]
 mod connection;
-#[cfg(feature = "transport")]
-pub mod host;
-#[cfg(feature = "transport")]
-pub mod host_recovery;
-#[cfg(feature = "transport")]
-pub mod host_status;
-#[cfg(feature = "transport")]
-pub mod host_transport;
-#[cfg(feature = "transport")]
-pub mod live_host;
-#[cfg(feature = "transport")]
-pub mod match_host_server;
 #[cfg(feature = "transport")]
 pub mod persistence;
 #[cfg(feature = "transport")]
@@ -43,13 +29,17 @@ pub mod recovery;
 #[cfg(feature = "transport")]
 pub mod replay;
 #[cfg(feature = "transport")]
-mod replay_baseline;
-#[cfg(feature = "transport")]
 pub mod runtime;
 #[cfg(feature = "transport")]
 pub mod runtime_measurements;
+
+// The servers: one match over WebTransport, many matches, one match over WebRTC.
+#[cfg(feature = "transport")]
+mod hosting;
 #[cfg(feature = "transport")]
 pub mod transport;
+#[cfg(feature = "webrtc-transport")]
+pub mod webrtc_transport;
 
 pub use browser::{
     BROWSER_MATCH_SEGMENT, BROWSER_PROTOCOL_CONTRACT, BROWSER_RECONNECT_SEGMENT,
@@ -111,22 +101,30 @@ pub use world::{
 };
 
 #[cfg(feature = "transport")]
+#[doc(no_inline)]
 pub use host::{HostError, HostStatus, MatchHost, MatchStatus, PlacementFailure};
 #[cfg(feature = "transport")]
+#[doc(no_inline)]
 pub use host_recovery::{
     HOST_RECOVERY_BUNDLE_VERSION, MatchHostRecoveryConfig, MatchHostRecoveryError,
     PreparedLiveMatchHost, PreparedMatchHost, prepare_live_match_host_for_recovery,
     prepare_match_host_for_recovery,
 };
 #[cfg(feature = "transport")]
+#[doc(no_inline)]
 pub use host_status::{
     DEFAULT_HOST_STATUS_PORT, HOST_STATUS_CONTRACT_VERSION, MatchHostStatusConfig,
 };
 #[cfg(feature = "transport")]
+#[doc(no_inline)]
 pub use host_transport::{MatchHostTransportError, MatchHostWebTransportConfig};
 #[cfg(feature = "transport")]
+pub use hosting::{host, host_recovery, host_status, host_transport, live_host, match_host_server};
+#[cfg(feature = "transport")]
+#[doc(no_inline)]
 pub use live_host::{ColdMatchResolver, LiveHostError, LiveMatchHost, LivePlacementFailure};
 #[cfg(feature = "transport")]
+#[doc(no_inline)]
 pub use match_host_server::{HostSource, MatchHostServer, MatchHostServerError};
 #[cfg(feature = "transport")]
 pub use persistence::{
@@ -139,12 +137,12 @@ pub use recovery::{
     MAX_RECOVERY_IMAGE_BYTES, RECOVERY_FORMAT_VERSION, RecoveryError, RecoveryImage,
 };
 #[cfg(feature = "transport")]
+pub use replay::baseline::{ReplayBaseline, ReplayPlayerWatermarks};
+#[cfg(feature = "transport")]
 pub use replay::{
     MAX_CANONICAL_SNAPSHOT_PAYLOAD_BYTES, REPLAY_FORMAT_VERSION, ReplayError, ReplayLog,
     ReplayRecord, ReplayVerification, verify_replay,
 };
-#[cfg(feature = "transport")]
-pub use replay_baseline::{ReplayBaseline, ReplayPlayerWatermarks};
 #[cfg(feature = "transport")]
 pub use runtime::{CommandOutcome, MatchRuntime, RuntimeError, RuntimeRecoveryError};
 #[cfg(feature = "transport")]
@@ -157,19 +155,4 @@ mod benchmarks;
 mod scaling_benchmarks;
 
 #[cfg(all(test, feature = "transport"))]
-mod test_support;
-
-#[cfg(all(test, feature = "transport"))]
-mod command_lane_acceptance;
-
-#[cfg(all(test, feature = "transport"))]
-mod welcome_handshake_acceptance;
-
-#[cfg(all(test, feature = "transport"))]
-mod host_input_tests;
-
-#[cfg(all(test, feature = "transport"))]
-mod checkpoint_tests;
-
-#[cfg(all(test, feature = "transport"))]
-mod persistence_tests;
+mod tests;

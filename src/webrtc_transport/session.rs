@@ -448,7 +448,7 @@ mod tests {
             client.pc.set_remote_description(answer).await.unwrap();
 
             let runtime = Arc::new(Mutex::new(MatchRuntime::new(
-                crate::checkpoint_tests::CounterSimulation::default(),
+                crate::tests::checkpoint_tests::CounterSimulation::default(),
                 400,
             )));
             let (snapshots, _) = broadcast::channel(1);

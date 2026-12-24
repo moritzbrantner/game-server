@@ -1,9 +1,9 @@
+use super::host::MatchId;
+use super::host_recovery::MatchHostRecoveryPlan;
+use super::host_transport::{MatchHostWebTransportConfig, serve_live_host_inner};
+use super::match_host_server::MatchHostServerError;
 use crate::LiveMatchHost;
 use crate::MatchControlService;
-use crate::host::MatchId;
-use crate::host_recovery::MatchHostRecoveryPlan;
-use crate::host_transport::{MatchHostWebTransportConfig, serve_live_host_inner};
-use crate::match_host_server::MatchHostServerError;
 use crate::simulation::GameSimulation;
 use hyper::body::Incoming;
 use hyper::server::conn::http1;
@@ -459,7 +459,7 @@ fn not_found() -> HttpResponse {
 mod tests {
     use super::*;
 
-    use crate::test_support::TestDirectory;
+    use crate::tests::test_support::TestDirectory;
     use crate::{
         BrowserRoutePrefix, DemoSimulation, MatchHost, MatchHostRecoveryConfig, MatchHostServer,
         MatchRuntime, WELCOME_BYTES, decode_welcome, prepare_live_match_host_for_recovery,

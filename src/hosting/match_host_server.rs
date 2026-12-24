@@ -4,14 +4,14 @@
 //! plus the listener configuration; control, status and shutdown are optional
 //! capabilities added with builder methods before [`MatchHostServer::serve`].
 
-use crate::control::{MatchControlService, RejectMatchControlService};
-use crate::host::MatchHost;
-use crate::host_recovery::{MatchHostRecoveryPlan, PreparedLiveMatchHost, PreparedMatchHost};
-use crate::host_status::{MatchHostStatusConfig, serve_live_host_with_status};
-use crate::host_transport::{
+use super::host::MatchHost;
+use super::host_recovery::{MatchHostRecoveryPlan, PreparedLiveMatchHost, PreparedMatchHost};
+use super::host_status::{MatchHostStatusConfig, serve_live_host_with_status};
+use super::host_transport::{
     MatchHostTransportError, MatchHostWebTransportConfig, serve_live_host_inner,
 };
-use crate::live_host::LiveMatchHost;
+use super::live_host::LiveMatchHost;
+use crate::control::{MatchControlService, RejectMatchControlService};
 use crate::simulation::GameSimulation;
 use std::error::Error;
 use std::fmt;

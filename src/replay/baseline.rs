@@ -1,6 +1,6 @@
 //! Runtime identity watermarks accompanying a simulation-owned canonical checkpoint.
+use super::{LaneSequences, MAX_CANONICAL_SNAPSHOT_PAYLOAD_BYTES, ReplayError};
 use crate::protocol::{PlayerId, snapshot_hash};
-use crate::replay::{LaneSequences, MAX_CANONICAL_SNAPSHOT_PAYLOAD_BYTES, ReplayError};
 use crate::simulation::SimulationSnapshot;
 use std::collections::BTreeMap;
 

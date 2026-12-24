@@ -1,8 +1,8 @@
 use crate::{
     LiveMatchHost, MatchHost, MatchId, MatchRuntime, PersistenceError, ReconnectToken, ReplayLog,
     ReplayRecord, RuntimeRecoveryError, SnapshotCommitBatch, SnapshotCommitFuture,
-    SnapshotCommitter, SnapshotPersistence, checkpoint_tests::CounterSimulation,
-    connection::SnapshotPublication,
+    SnapshotCommitter, SnapshotPersistence, connection::SnapshotPublication,
+    tests::checkpoint_tests::CounterSimulation,
 };
 use std::{sync::Arc, time::Duration};
 use tokio::sync::{mpsc, oneshot};

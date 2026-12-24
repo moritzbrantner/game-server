@@ -1,10 +1,10 @@
 //! The in-memory replay history: records and the append-only log that holds them.
 use super::ReplayError;
+use super::baseline::ReplayBaseline;
 use super::codec::{
     RECORD_HEADER_BYTES, REPLAY_HEADER_BYTES, decode_records, encode_records, record_body_len,
 };
 use crate::protocol::{CommandLane, PlayerId};
-use crate::replay_baseline::ReplayBaseline;
 use crate::simulation::SimulationSnapshot;
 use std::fmt;
 

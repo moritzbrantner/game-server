@@ -1,11 +1,11 @@
+use super::host::MatchId;
+use super::host_recovery::{MatchHostRecoveryPlan, consume_recovery_bundle, write_recovery_bundle};
+use super::live_host::LiveMatchHost;
 use crate::browser::{BrowserAdmission, BrowserOriginAllowlist, BrowserRoutePrefix};
 use crate::connection::{
     AdmissionRequest, ConnectionState, MAX_CONCURRENT_CONTROL_HANDLERS, handle_connection,
 };
 use crate::control::{ControlContext, ControlService, ControlServiceError, MatchControlService};
-use crate::host::MatchId;
-use crate::host_recovery::{MatchHostRecoveryPlan, consume_recovery_bundle, write_recovery_bundle};
-use crate::live_host::LiveMatchHost;
 use crate::recovery::RecoveryImage;
 use crate::simulation::GameSimulation;
 use std::collections::BTreeMap;
@@ -425,7 +425,7 @@ mod tests {
 
     #[tokio::test]
     async fn configured_origins_gate_browser_sessions_and_admit_native_sessions_without_origin() {
-        use crate::test_support::TestDirectory;
+        use crate::tests::test_support::TestDirectory;
         use crate::{BrowserOriginAllowlist, ReconnectToken, WELCOME_BYTES, decode_welcome};
         use wtransport::{ClientConfig, endpoint::ConnectOptions, error::ConnectingError};
 
@@ -564,8 +564,8 @@ mod tests {
     }
     #[tokio::test]
     async fn cold_hosted_routes_restore_one_runtime_before_real_session_admission() {
-        use crate::checkpoint_tests::CounterSimulation;
-        use crate::test_support::TestDirectory;
+        use crate::tests::checkpoint_tests::CounterSimulation;
+        use crate::tests::test_support::TestDirectory;
         use crate::{
             ColdMatchResolver, PersistenceError, SnapshotCommitFuture, WELCOME_BYTES,
             decode_welcome,

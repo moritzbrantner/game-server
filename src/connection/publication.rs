@@ -305,7 +305,7 @@ mod tests {
     #[test]
     fn committed_private_frame_does_not_project_later_uncommitted_mutations() {
         let mut runtime = MatchRuntime::new_with_replay_capture(
-            crate::checkpoint_tests::CounterSimulation::default(),
+            crate::tests::checkpoint_tests::CounterSimulation::default(),
             30,
         );
         let lease = runtime.admit(ReconnectToken([1; 16])).unwrap();

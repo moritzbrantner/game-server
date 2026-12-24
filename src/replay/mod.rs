@@ -1,3 +1,4 @@
+pub(crate) mod baseline;
 mod codec;
 mod error;
 mod log;

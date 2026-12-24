@@ -463,7 +463,7 @@ fn io_error(error: std::io::Error) -> MatchHostRecoveryError {
 mod tests {
     use super::*;
 
-    use crate::test_support::TestDirectory;
+    use crate::tests::test_support::TestDirectory;
     use crate::{DemoSimulation, RECONNECT_TOKEN_BYTES, ReconnectToken};
 
     fn factory(_: &MatchId) -> Result<DemoSimulation, std::convert::Infallible> {

@@ -73,7 +73,7 @@ async fn managed_attachment_keeps_one_committed_tick_owner_and_scoped_control() 
         let id = MatchId::new("managed").unwrap();
         let mut matches = MatchHost::new(1).unwrap();
         let mut runtime = MatchRuntime::new_with_replay_capture(
-            crate::checkpoint_tests::CounterSimulation::default(),
+            crate::tests::checkpoint_tests::CounterSimulation::default(),
             400,
         );
         let private = runtime.admit(ReconnectToken([7; 16])).unwrap();
@@ -245,7 +245,7 @@ async fn managed_attachment_keeps_one_committed_tick_owner_and_scoped_control() 
         .unwrap();
         let checkpoint = host.checkpoint(&id).await.unwrap();
         let restored = MatchRuntime::restore_from_recovery(
-            crate::checkpoint_tests::CounterSimulation::default(),
+            crate::tests::checkpoint_tests::CounterSimulation::default(),
             checkpoint,
         )
         .unwrap();
@@ -266,7 +266,10 @@ async fn content_requires_mutual_opt_in_without_changing_gameplay() {
             matches
                 .insert(
                     id.clone(),
-                    MatchRuntime::new(crate::checkpoint_tests::CounterSimulation::default(), 400),
+                    MatchRuntime::new(
+                        crate::tests::checkpoint_tests::CounterSimulation::default(),
+                        400,
+                    ),
                 )
                 .unwrap();
             let host = LiveMatchHost::new(matches);

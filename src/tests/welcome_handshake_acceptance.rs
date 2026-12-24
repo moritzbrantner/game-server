@@ -47,7 +47,7 @@
 //! Clients use a 1 s keep-alive like `control-client` and `netem-client`, so a
 //! client with nothing to send still learns that the server dropped its connection.
 
-use crate::command_lane_acceptance::{
+use super::command_lane_acceptance::{
     APPLIED, Applied, DATAGRAM, LossyRelay, RELIABLE, TestServer, ack, read_welcome,
     try_connect_session,
 };
