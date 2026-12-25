@@ -26,6 +26,9 @@ impl WebRtcControlService for ParticipantEcho {
         assert_eq!(id.as_str(), "managed");
         assert_eq!(context.player_id, 2);
         assert!(context.connection_epoch > 0);
+        if payload == b"oversized" {
+            return Ok(vec![0; MAX_CONTROL_PAYLOAD_BYTES + 1]);
+        }
         Ok(payload.to_vec())
     }
 }
@@ -140,6 +143,12 @@ async fn managed_attachment_keeps_one_committed_tick_owner_and_scoped_control() 
         approved.send(()).unwrap();
         let mut client = guests.join_next().await.unwrap().unwrap().unwrap();
         assert_eq!(client.control(b"bound").await.unwrap().payload, b"bound");
+        // A response the wire cannot carry rejects that request, not the peer.
+        assert!(!client.control(b"oversized").await.unwrap().accepted);
+        assert_eq!(
+            client.control(b"still here").await.unwrap().payload,
+            b"still here"
+        );
         let snapshot = client.snapshot().await.unwrap();
         assert!(snapshot.tick > 0);
         assert_eq!(snapshot.payload.len(), 8); // Canonical payload contains both players.

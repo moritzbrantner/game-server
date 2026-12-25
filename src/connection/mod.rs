@@ -21,6 +21,7 @@ pub(crate) use publication::snapshot_for_connection;
 pub(crate) use {
     admission::{generate_reconnect_token, rollback_failed_welcome, welcome},
     commands::{datagram_rejection, run_command_lane_with_authorization},
+    control_dispatch::control_response,
     publication::next_publication,
     snapshot_sender::SentTicks,
 };

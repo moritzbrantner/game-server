@@ -1,6 +1,8 @@
 //! Runs reliable control handlers off the async runtime, bounded and fenced by epoch.
 
-use crate::control::{ControlContext, ControlService, ControlServiceError};
+use crate::control::{
+    ControlContext, ControlService, ControlServiceError, ControlWireError, encode_control_response,
+};
 use crate::runtime::MatchRuntime;
 use crate::runtime_measurements::{RuntimeMeasurements, RuntimeTiming};
 use crate::simulation::GameSimulation;
@@ -56,6 +58,23 @@ impl<S: GameSimulation> ControlDispatch<S> {
             .ok_or_else(|| "reliable-control handler was not spawned".to_owned())?
             .map_err(|error| format!("reliable-control handler task failed: {error}"))?
     }
+}
+
+/// The frame that answers a handled request. A refusal and a payload above the wire limit both
+/// reject only this request; the connection stays open.
+pub(crate) fn control_response(
+    handled: Result<Vec<u8>, ControlServiceError>,
+) -> Result<Vec<u8>, ControlWireError> {
+    let accepted = match handled {
+        Ok(payload) => {
+            encode_control_response(true, &payload).map_err(|error| ("response", error.to_string()))
+        }
+        Err(error) => Err(("request", error.to_string())),
+    };
+    accepted.or_else(|(refused, error)| {
+        eprintln!("reliable-control {refused} rejected: {error}");
+        encode_control_response(false, b"")
+    })
 }
 
 #[cfg(test)]

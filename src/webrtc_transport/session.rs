@@ -240,11 +240,8 @@ impl<'a, S: GameSimulation> EstablishedPeer<'a, S> {
                     let handled = handled
                         .ok_or(WebRtcError("control missing"))?
                         .map_err(|_| WebRtcError("control task failed"))??;
-                    let response = match handled {
-                        Ok(payload) => crate::encode_control_response(true, &payload),
-                        Err(_) => crate::encode_control_response(false, &[]),
-                    }
-                    .map_err(|_| WebRtcError("invalid control response"))?;
+                    let response = connection::control_response(handled)
+                        .map_err(|_| WebRtcError("invalid control response"))?;
                     peer::send(&channels.session, &response).await?;
                 }
                 publication = connection::next_publication(
