@@ -12,12 +12,12 @@ use crate::{
 };
 use ring::rand::{SecureRandom, SystemRandom};
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{Mutex, Semaphore, broadcast};
-use tokio::task::JoinSet;
+use tokio::task::{self, JoinSet};
 use tokio::time::timeout;
 use webrtc::peer_connection::{PeerConnection, RTCIceServer, RTCSessionDescription};
 
@@ -66,6 +66,20 @@ impl ControlService for ParticipantControl {
     ) -> std::result::Result<Vec<u8>, ControlServiceError> {
         self.service
             .handle(&self.participant_id, &self.match_id, context, payload)
+    }
+}
+
+/// One connected guest and the task that serves it.
+struct Guest {
+    connection: Arc<dyn PeerConnection>,
+    task: task::Id,
+}
+impl Guest {
+    /// A connection that fails to close is already gone; the match goes on for everyone else.
+    async fn close(self) {
+        if let Err(error) = self.connection.close().await {
+            eprintln!("WebRTC connection did not close cleanly: {error}");
+        }
     }
 }
 
@@ -192,13 +206,17 @@ impl<S: GameSimulation> WebRtcHost<S> {
         F: Future<Output = bool> + Send + 'static,
         A: Fn(&str) -> bool + Send + Sync + 'static,
     {
-        let tick_hz = {
+        let (tick_hz, max_players) = {
             let runtime = self.state.runtime.lock().await;
             self.state.measurements = runtime.measurements().cloned();
-            runtime.tick_hz()
+            (runtime.tick_hz(), runtime.max_players())
         };
         if tick_hz == 0 {
             return Err(WebRtcError("invalid tick frequency"));
+        }
+        // The welcome carries the capacity in 16 bits, so every join would fail and keep its slot.
+        if max_players > usize::from(u16::MAX) {
+            return Err(WebRtcError("player capacity exceeds the welcome limit"));
         }
         let _ticks = self
             .managed
@@ -207,10 +225,10 @@ impl<S: GameSimulation> WebRtcHost<S> {
         let authorize = Arc::new(authorize);
         let revalidate = Arc::new(revalidate);
         let mut approvals: JoinSet<(String, Value, bool)> = JoinSet::new();
-        let mut pending = BTreeSet::new();
+        let mut pending: BTreeMap<String, task::Id> = BTreeMap::new();
         let mut managed_poll = tokio::time::interval(MANAGED_HOST_POLL);
         let mut peers = JoinSet::new();
-        let mut participants: BTreeMap<String, Arc<dyn PeerConnection>> = BTreeMap::new();
+        let mut participants: BTreeMap<String, Guest> = BTreeMap::new();
         tokio::pin!(shutdown);
         let mut heartbeat = tokio::time::interval(LOBBY_HEARTBEAT);
         heartbeat.tick().await;
@@ -242,16 +260,20 @@ impl<S: GameSimulation> WebRtcHost<S> {
                         }
                         (event, true)
                     }
-                    _ => continue,
-                },
-                ended = peers.join_next(), if !peers.is_empty() => {
-                    if let Some(Ok((participant, connection))) = ended
-                        && participants
-                            .get(&participant)
-                            .is_some_and(|current| Arc::ptr_eq(current, &connection))
-                    {
-                        participants.remove(&participant);
+                    // The game's approval panicked: the guest may ask again.
+                    Some(Err(error)) => {
+                        pending.retain(|_, task| *task != error.id());
+                        continue;
                     }
+                    None => continue,
+                },
+                ended = peers.join_next_with_id(), if !peers.is_empty() => {
+                    let task = match ended {
+                        Some(Ok((task, ()))) => task,
+                        Some(Err(error)) => error.id(),
+                        None => continue,
+                    };
+                    participants.retain(|_, guest| guest.task != task);
                     continue;
                 }
             };
@@ -271,27 +293,27 @@ impl<S: GameSimulation> WebRtcHost<S> {
                         let Some(authorization) = offered_authorization(payload) else {
                             continue;
                         };
-                        if approvals.len() >= MAX_PENDING_APPROVALS
-                            || !pending.insert(from.to_owned())
-                        {
+                        if approvals.len() >= MAX_PENDING_APPROVALS || pending.contains_key(from) {
                             continue;
                         }
                         let participant = from.to_owned();
+                        let guest = participant.clone();
                         let authorize = Arc::clone(&authorize);
-                        approvals.spawn(async move {
+                        let approval = approvals.spawn(async move {
                             let approval =
                                 async { authorize(participant.clone(), authorization).await };
                             let approved =
                                 timeout(APPROVAL_TIMEOUT, approval).await.unwrap_or(false);
                             (participant, event, approved)
                         });
+                        pending.insert(guest, approval.id());
                         continue;
                     }
                     if !revalidate(from) || peers.len() >= MAX_PEER_TASKS {
                         continue;
                     }
                     if let Some(previous) = participants.remove(from) {
-                        previous.close().await?;
+                        previous.close().await;
                     }
                     if participants.len() >= MAX_CONNECTED_GUESTS {
                         continue;
@@ -318,15 +340,14 @@ impl<S: GameSimulation> WebRtcHost<S> {
                     };
                     let participant = from.to_owned();
                     let connection = Arc::clone(&peer.pc);
-                    participants.insert(participant.clone(), Arc::clone(&connection));
                     let state = self.guest_state(&participant);
                     let content = content_enabled
                         .then(|| self.guest_content(&participant))
                         .flatten();
                     let revalidate = Arc::clone(&revalidate);
                     let managed_host = self.managed.as_ref().map(|managed| managed.host.clone());
-                    peers.spawn(async move {
-                        let guest = participant.clone();
+                    let guest = participant.clone();
+                    let served = peers.spawn(async move {
                         let authorized = move || {
                             revalidate(&guest)
                                 && managed_host.as_ref().is_none_or(LiveMatchHost::is_serving)
@@ -336,14 +357,15 @@ impl<S: GameSimulation> WebRtcHost<S> {
                         if let Err(error) = served {
                             eprintln!("WebRTC peer ended: {error}");
                         }
-                        (participant, connection)
                     });
+                    let task = served.id();
+                    participants.insert(participant, Guest { connection, task });
                 }
                 Some("participant-disconnected") => {
                     if let Some(id) = event["participantId"].as_str()
-                        && let Some(connection) = participants.remove(id)
+                        && let Some(guest) = participants.remove(id)
                     {
-                        connection.close().await?;
+                        guest.close().await;
                     }
                 }
                 // A peer can leave while its answer is gathering. Refusing
@@ -474,6 +496,7 @@ fn managed_state<S: GameSimulation>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{SimulationError, SimulationSnapshot};
 
     struct EchoContent;
 
@@ -569,5 +592,110 @@ mod tests {
         })
         .await
         .expect("bounded content saturation probe");
+    }
+
+    /// A match that only has a capacity.
+    struct Crowd(usize);
+    impl GameSimulation for Crowd {
+        fn tick_hz(&self) -> u16 {
+            20
+        }
+        fn max_players(&self) -> usize {
+            self.0
+        }
+        fn current_tick(&self) -> u64 {
+            0
+        }
+        fn add_player(&mut self, _: crate::PlayerId) -> std::result::Result<(), SimulationError> {
+            Ok(())
+        }
+        fn remove_player(&mut self, _: crate::PlayerId) -> bool {
+            true
+        }
+        fn apply_command(
+            &mut self,
+            _: crate::PlayerId,
+            _: u32,
+            _: &[u8],
+        ) -> std::result::Result<(), SimulationError> {
+            Ok(())
+        }
+        fn advance_tick(&mut self) -> std::result::Result<(), SimulationError> {
+            Ok(())
+        }
+        fn snapshot(&self) -> std::result::Result<SimulationSnapshot, SimulationError> {
+            Ok(SimulationSnapshot::new(0, Vec::new()))
+        }
+    }
+
+    /// A standalone host for `simulation` and its guest's end of the signaling.
+    async fn standalone<S: GameSimulation>(simulation: S) -> (WebRtcHost<S>, Lobby, JoinSet<()>) {
+        let (lobby, guest, signaling) =
+            crate::webrtc_transport::setup::test_support::lobbies().await;
+        let host = WebRtcHost::new(
+            lobby,
+            MatchId::new("standalone").unwrap(),
+            Arc::new(Mutex::new(MatchRuntime::new(simulation, 400))),
+            Arc::new(crate::RejectControlService),
+            WebRtcHostConfig {
+                bind_ip: "127.0.0.1".to_owned(),
+                relay_only: false,
+            },
+        )
+        .unwrap();
+        (host, guest, signaling)
+    }
+
+    #[tokio::test]
+    async fn refuses_a_match_whose_capacity_does_not_fit_the_welcome() {
+        let too_many = usize::from(u16::MAX) + 1;
+        let (host, _guest, _signaling) = standalone(Crowd(too_many)).await;
+        assert_eq!(
+            host.run(|_| true, std::future::ready(())).await,
+            Err(WebRtcError("player capacity exceeds the welcome limit"))
+        );
+        let (host, _guest, _signaling) = standalone(Crowd(too_many - 1)).await;
+        assert_eq!(host.run(|_| true, std::future::ready(())).await, Ok(()));
+    }
+
+    #[tokio::test]
+    async fn a_panicking_approval_lets_the_guest_ask_again() {
+        let (host, mut guest, _signaling) = standalone(crate::DemoSimulation::default()).await;
+        let (asked, mut requests) = tokio::sync::mpsc::unbounded_channel();
+        let (stop, shutdown) = tokio::sync::oneshot::channel();
+        let mut tasks = JoinSet::new();
+        tasks.spawn(host.run_with_authorization(
+            move |participant, _| {
+                asked.send(participant).unwrap();
+                async { panic!("the game's approval failed") }
+            },
+            |_| true,
+            async {
+                let _ = shutdown.await;
+            },
+        ));
+        for _ in 0..2 {
+            let asked = async {
+                // An offer that arrives before the host noticed the panic is still ignored.
+                loop {
+                    let offer = json!({
+                        "adapter": SIGNAL_ADAPTER,
+                        "kind": "offer",
+                        "matchId": "standalone",
+                    });
+                    guest.signal("00000001", offer).await.unwrap();
+                    let wait = Duration::from_millis(100);
+                    if let Ok(asked) = timeout(wait, requests.recv()).await {
+                        break asked;
+                    }
+                }
+            };
+            let asked = timeout(Duration::from_secs(5), asked)
+                .await
+                .expect("the host asks the game about the guest");
+            assert_eq!(asked.as_deref(), Some("00000002"));
+        }
+        stop.send(()).unwrap();
+        assert_eq!(tasks.join_next().await.unwrap().unwrap(), Ok(()));
     }
 }
