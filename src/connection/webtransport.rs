@@ -4,17 +4,14 @@ use super::admission::{
     AdmissionRequest, generate_reconnect_token, rollback_failed_welcome, welcome,
 };
 use super::commands::{datagram_rejection, run_command_lane};
-use super::control_dispatch::ControlDispatch;
+use super::control_dispatch::{ControlDispatch, control_response};
 use super::publication::{SnapshotPublication, next_publication, snapshot_for_connection};
 use super::snapshot_sender::{SnapshotDelivery, SnapshotSendError, SnapshotSender};
 use super::{
     CLOSE_DATAGRAM, CLOSE_RUNTIME, CLOSE_SERVER, COMMAND_LANE_FRAME_TIMEOUT,
     CONTROL_EXCHANGE_TIMEOUT, Close, ConnectionState, STREAM_CLASS_BYTES,
 };
-use crate::control::{
-    CONTROL_HEADER_BYTES, MAX_CONTROL_PAYLOAD_BYTES, decode_control_request,
-    encode_control_response,
-};
+use crate::control::{CONTROL_HEADER_BYTES, MAX_CONTROL_PAYLOAD_BYTES, decode_control_request};
 use crate::protocol::{
     COMMAND_LANE_MAGIC, MAX_COMMAND_LANES_PER_CONNECTION, decode_command, encode_command_rejection,
     encode_welcome,
@@ -456,19 +453,7 @@ async fn run_control_stream<S: GameSimulation>(
         }
 
         let handled = dispatch.handle(request.payload).await?;
-        let response = match handled {
-            Ok(payload) => match encode_control_response(true, &payload) {
-                Ok(response) => response,
-                Err(error) => {
-                    eprintln!("reliable-control response rejected: {error}");
-                    encode_control_response(false, b"").map_err(|error| error.to_string())?
-                }
-            },
-            Err(error) => {
-                eprintln!("reliable-control request rejected: {error}");
-                encode_control_response(false, b"").map_err(|error| error.to_string())?
-            }
-        };
+        let response = control_response(handled).map_err(|error| error.to_string())?;
 
         send_stream
             .write_all(&response)

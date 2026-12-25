@@ -40,6 +40,8 @@ Single-match applications opt in with `SingleMatchServer::control` and provide a
 
 Control handlers run off the async runtime. A server instance admits at most 64 handler executions at once, and that permit remains occupied until the synchronous handler actually exits even if its WebTransport exchange has already timed out. This prevents repeated transport timeouts from creating an unbounded tail of detached blocking work.
 
+A refused request and a response payload above 4 KiB are both answered with a rejected response. Only that request fails; the WebTransport session or WebRTC peer stays connected.
+
 Handler dispatch rechecks the connection epoch after waiting for capacity and after entering the blocking pool. Closing a connection cancels its pending exchanges; canceling an exchange also cancels handlers still queued in the blocking pool. A synchronous handler that has already started cannot be interrupted. It runs without holding the simulation lock and remains responsible for fencing delayed external side effects using its control context.
 
 ## Trusted host inputs
