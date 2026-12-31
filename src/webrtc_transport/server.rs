@@ -1,9 +1,10 @@
 //! Hosts one match over WebRTC: guest approval and signaling through the setup lobby, one task
-//! per admitted peer (see `session`).
+//! per offer being answered and one per admitted peer (see `session`).
 
 use super::content::{ContentBinding, MAX_CONCURRENT_CONTENT_REQUESTS};
 use super::peer::{Channels, NEGOTIATE_TIMEOUT, Peer};
 use super::session::serve_peer;
+use super::setup::TurnSource;
 use super::{Lobby, Result, SIGNAL_ADAPTER, TICKET_BYTES, WebRtcError};
 use crate::connection::{self, ConnectionState};
 use crate::{
@@ -17,16 +18,17 @@ use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{Mutex, Semaphore, broadcast};
-use tokio::task::{self, JoinSet};
+use tokio::task::{self, AbortHandle, JoinError, JoinSet};
 use tokio::time::timeout;
-use webrtc::peer_connection::{PeerConnection, RTCIceServer, RTCSessionDescription};
+use webrtc::peer_connection::{PeerConnection, RTCSessionDescription};
 
 /// Guests waiting for the game's approval, one request per participant.
 const MAX_PENDING_APPROVALS: usize = 32;
 const APPROVAL_TIMEOUT: Duration = Duration::from_secs(60);
-/// Guests connected at a time.
+/// Guests connected or being answered at a time.
 const MAX_CONNECTED_GUESTS: usize = 16;
-/// Peer tasks, which include replaced connections that are still closing.
+/// Peer tasks, which include replaced connections that are still closing, and the offers
+/// being answered, which become peer tasks.
 const MAX_PEER_TASKS: usize = 32;
 const LOBBY_HEARTBEAT: Duration = Duration::from_secs(20);
 /// How soon an attached host notices that its managed owner stopped serving or drains.
@@ -79,6 +81,77 @@ impl Guest {
     async fn close(self) {
         if let Err(error) = self.connection.close().await {
             eprintln!("WebRTC connection did not close cleanly: {error}");
+        }
+    }
+}
+
+/// An answered offer: the peer to serve once the host loop has sent `answer` to its guest.
+struct Negotiated {
+    peer: Peer,
+    channels: Channels,
+    ticket: [u8; TICKET_BYTES],
+    answer: Value,
+    content_enabled: bool,
+}
+
+/// A finished negotiation task: its participant and what came of the offer.
+type Answered = (String, Result<Negotiated>);
+
+/// Offers being answered, at most one per participant. They run off the host loop, so a slow
+/// one holds up nobody else and a failed one costs only its own guest the join.
+#[derive(Default)]
+struct Negotiations {
+    tasks: JoinSet<Answered>,
+    current: BTreeMap<String, AbortHandle>,
+}
+
+impl Negotiations {
+    fn len(&self) -> usize {
+        self.current.len()
+    }
+
+    fn start(
+        &mut self,
+        participant: &str,
+        negotiation: impl Future<Output = Result<Negotiated>> + Send + 'static,
+    ) {
+        self.cancel(participant);
+        let guest = participant.to_owned();
+        let task = self.tasks.spawn(async move { (guest, negotiation.await) });
+        self.current.insert(participant.to_owned(), task);
+    }
+
+    fn cancel(&mut self, participant: &str) {
+        if let Some(task) = self.current.remove(participant) {
+            task.abort();
+        }
+    }
+
+    /// The answered offer of a finished task, unless it failed or was cancelled.
+    fn finished(
+        &mut self,
+        joined: Option<std::result::Result<(task::Id, Answered), JoinError>>,
+    ) -> Option<(String, Negotiated)> {
+        match joined? {
+            Ok((task, (participant, outcome))) => {
+                // A cancelled negotiation can finish before its abort takes effect.
+                if self.current.get(&participant).map(AbortHandle::id) != Some(task) {
+                    return None;
+                }
+                self.current.remove(&participant);
+                match outcome {
+                    Ok(negotiated) => Some((participant, negotiated)),
+                    Err(error) => {
+                        eprintln!("WebRTC negotiation failed: {error}");
+                        None
+                    }
+                }
+            }
+            // Cancelled, or it panicked: the guest may offer again.
+            Err(error) => {
+                self.current.retain(|_, task| task.id() != error.id());
+                None
+            }
         }
     }
 }
@@ -196,6 +269,10 @@ impl<S: GameSimulation> WebRtcHost<S> {
     /// Approval has a 60-second bound and runs without blocking signaling or
     /// heartbeat. Revalidation must be cheap and current; it runs before ticket
     /// creation and again under the runtime lock immediately before admission.
+    ///
+    /// Each approved offer is answered in a task of its own, so a guest whose relay
+    /// credentials or negotiation fail or hang loses only its own join. A participant's
+    /// newer offer ends its older one that is still being answered.
     pub async fn run_with_authorization<F, A>(
         mut self,
         authorize: impl Fn(String, Vec<u8>) -> F + Send + Sync + 'static,
@@ -229,6 +306,8 @@ impl<S: GameSimulation> WebRtcHost<S> {
         let mut managed_poll = tokio::time::interval(MANAGED_HOST_POLL);
         let mut peers = JoinSet::new();
         let mut participants: BTreeMap<String, Guest> = BTreeMap::new();
+        let mut negotiations = Negotiations::default();
+        let turn = Arc::new(self.lobby.turn_source());
         tokio::pin!(shutdown);
         let mut heartbeat = tokio::time::interval(LOBBY_HEARTBEAT);
         heartbeat.tick().await;
@@ -267,6 +346,14 @@ impl<S: GameSimulation> WebRtcHost<S> {
                     }
                     None => continue,
                 },
+                joined = negotiations.tasks.join_next_with_id(), if !negotiations.tasks.is_empty() => {
+                    if let Some((participant, negotiated)) = negotiations.finished(joined)
+                        && let Some(guest) = self.serve_negotiated(&participant, negotiated, &revalidate, &mut peers).await
+                    {
+                        participants.insert(participant, guest);
+                    }
+                    continue;
+                }
                 ended = peers.join_next_with_id(), if !peers.is_empty() => {
                     let task = match ended {
                         Some(Ok((task, ()))) => task,
@@ -290,6 +377,9 @@ impl<S: GameSimulation> WebRtcHost<S> {
                         continue;
                     }
                     if !approved {
+                        // Signaling has no offer id: the guest would take the answer to its
+                        // older offer for the answer to this one.
+                        negotiations.cancel(from);
                         let Some(authorization) = offered_authorization(payload) else {
                             continue;
                         };
@@ -309,63 +399,35 @@ impl<S: GameSimulation> WebRtcHost<S> {
                         pending.insert(guest, approval.id());
                         continue;
                     }
-                    if !revalidate(from) || peers.len() >= MAX_PEER_TASKS {
+                    // Every offer being answered holds the peer task and the seat it will take.
+                    if !revalidate(from) || peers.len() + negotiations.len() >= MAX_PEER_TASKS {
                         continue;
                     }
                     if let Some(previous) = participants.remove(from) {
                         previous.close().await;
                     }
-                    if participants.len() >= MAX_CONNECTED_GUESTS {
+                    if participants.len() + negotiations.len() >= MAX_CONNECTED_GUESTS {
                         continue;
                     }
                     let Ok(offer) = serde_json::from_value(payload["description"].clone()) else {
                         continue;
                     };
-                    let servers = match self.lobby.turn_servers().await {
-                        Ok(servers) => servers,
-                        Err(error) => break Err(error),
-                    };
                     let content_enabled = self.content.is_some() && payload["contentVersion"] == 1;
-                    let answer = self.answer_offer(from, offer, servers, content_enabled);
-                    let (peer, channels, ticket) = match timeout(NEGOTIATE_TIMEOUT, answer).await {
-                        Ok(Ok(negotiated)) => negotiated,
-                        Ok(Err(error)) => {
-                            eprintln!("WebRTC negotiation failed: {error}");
-                            continue;
-                        }
-                        Err(_) => {
-                            eprintln!("WebRTC host negotiation timed out");
-                            continue;
-                        }
-                    };
-                    let participant = from.to_owned();
-                    let connection = Arc::clone(&peer.pc);
-                    let state = self.guest_state(&participant);
-                    let content = content_enabled
-                        .then(|| self.guest_content(&participant))
-                        .flatten();
-                    let revalidate = Arc::clone(&revalidate);
-                    let managed_host = self.managed.as_ref().map(|managed| managed.host.clone());
-                    let guest = participant.clone();
-                    let served = peers.spawn(async move {
-                        let authorized = move || {
-                            revalidate(&guest)
-                                && managed_host.as_ref().is_none_or(LiveMatchHost::is_serving)
-                        };
-                        let served =
-                            serve_peer(peer, channels, ticket, state, content, authorized).await;
-                        if let Err(error) = served {
-                            eprintln!("WebRTC peer ended: {error}");
-                        }
-                    });
-                    let task = served.id();
-                    participants.insert(participant, Guest { connection, task });
+                    let negotiation = negotiate(
+                        Arc::clone(&turn),
+                        self.config.clone(),
+                        self.match_id.clone(),
+                        offer,
+                        content_enabled,
+                    );
+                    negotiations.start(from, negotiation);
                 }
                 Some("participant-disconnected") => {
-                    if let Some(id) = event["participantId"].as_str()
-                        && let Some(guest) = participants.remove(id)
-                    {
-                        guest.close().await;
+                    if let Some(id) = event["participantId"].as_str() {
+                        negotiations.cancel(id);
+                        if let Some(guest) = participants.remove(id) {
+                            guest.close().await;
+                        }
                     }
                 }
                 // A peer can leave while its answer is gathering. Refusing
@@ -374,6 +436,8 @@ impl<S: GameSimulation> WebRtcHost<S> {
                 _ => {}
             }
         };
+        // Nobody is left to send an answer.
+        negotiations.tasks.shutdown().await;
         if self.managed.is_none() {
             self.state.runtime.lock().await.begin_drain();
         }
@@ -390,38 +454,48 @@ impl<S: GameSimulation> WebRtcHost<S> {
         result
     }
 
-    /// Answers one approved offer. The answer carries a fresh ticket the guest must return
-    /// before it is admitted.
-    async fn answer_offer(
+    /// Sends the answer of a finished negotiation to its guest and starts serving the peer.
+    async fn serve_negotiated<A>(
         &mut self,
         participant: &str,
-        offer: RTCSessionDescription,
-        servers: Vec<RTCIceServer>,
-        content_enabled: bool,
-    ) -> Result<(Peer, Channels, [u8; TICKET_BYTES])> {
-        let mut peer = Peer::new(servers, self.config.relay_only, &self.config.bind_ip).await?;
-        peer.pc.set_remote_description(offer).await?;
-        let mut channels = peer.create_channels().await?;
-        if content_enabled {
-            channels.content = Some(peer.create_content_channel().await?);
+        negotiated: Negotiated,
+        revalidate: &Arc<A>,
+        peers: &mut JoinSet<()>,
+    ) -> Option<Guest>
+    where
+        A: Fn(&str) -> bool + Send + Sync + 'static,
+    {
+        let Negotiated {
+            peer,
+            channels,
+            ticket,
+            answer,
+            content_enabled,
+        } = negotiated;
+        // WSS targets the authenticated participant.
+        if let Err(error) = self.lobby.signal(participant, answer).await {
+            eprintln!("WebRTC answer was not sent: {error}");
+            return None;
         }
-        let answer = peer.local_description(false).await?;
-        let mut ticket = [0_u8; TICKET_BYTES];
-        SystemRandom::new()
-            .fill(&mut ticket)
-            .map_err(|_| WebRtcError("ticket randomness unavailable"))?;
-        // WSS targets the authenticated participant; this ticket is single-use,
-        // match/lobby/DTLS-offer scoped and expires with the negotiation deadline.
-        let payload = json!({
-            "adapter": SIGNAL_ADAPTER,
-            "kind": "answer",
-            "matchId": self.match_id.as_str(),
-            "description": answer,
-            "ticket": ticket,
-            "contentVersion": content_enabled.then_some(1),
+        let connection = Arc::clone(&peer.pc);
+        let state = self.guest_state(participant);
+        let content = content_enabled
+            .then(|| self.guest_content(participant))
+            .flatten();
+        let revalidate = Arc::clone(revalidate);
+        let managed_host = self.managed.as_ref().map(|managed| managed.host.clone());
+        let guest = participant.to_owned();
+        let served = peers.spawn(async move {
+            let authorized = move || {
+                revalidate(&guest) && managed_host.as_ref().is_none_or(LiveMatchHost::is_serving)
+            };
+            let served = serve_peer(peer, channels, ticket, state, content, authorized).await;
+            if let Err(error) = served {
+                eprintln!("WebRTC peer ended: {error}");
+            }
         });
-        self.lobby.signal(participant, payload).await?;
-        Ok((peer, channels, ticket))
+        let task = served.id();
+        Some(Guest { connection, task })
     }
 
     /// The match as one guest's connection sees it: a managed match's control service learns
@@ -447,6 +521,51 @@ impl<S: GameSimulation> WebRtcHost<S> {
             permits: Arc::clone(&self.content_permits),
         })
     }
+}
+
+/// Answers one approved offer away from the host loop, which sends the answer. The answer
+/// carries a fresh ticket the guest must return before it is admitted.
+async fn negotiate(
+    turn: Arc<TurnSource>,
+    config: WebRtcHostConfig,
+    match_id: MatchId,
+    offer: RTCSessionDescription,
+    content_enabled: bool,
+) -> Result<Negotiated> {
+    let servers = turn.servers().await?;
+    let answer = async {
+        let mut peer = Peer::new(servers, config.relay_only, &config.bind_ip).await?;
+        peer.pc.set_remote_description(offer).await?;
+        let mut channels = peer.create_channels().await?;
+        if content_enabled {
+            channels.content = Some(peer.create_content_channel().await?);
+        }
+        let description = peer.local_description(false).await?;
+        let mut ticket = [0_u8; TICKET_BYTES];
+        SystemRandom::new()
+            .fill(&mut ticket)
+            .map_err(|_| WebRtcError("ticket randomness unavailable"))?;
+        // This ticket is single-use, match/lobby/DTLS-offer scoped and expires with the
+        // admission deadline.
+        let answer = json!({
+            "adapter": SIGNAL_ADAPTER,
+            "kind": "answer",
+            "matchId": match_id.as_str(),
+            "description": description,
+            "ticket": ticket,
+            "contentVersion": content_enabled.then_some(1),
+        });
+        Ok::<_, WebRtcError>(Negotiated {
+            peer,
+            channels,
+            ticket,
+            answer,
+            content_enabled,
+        })
+    };
+    timeout(NEGOTIATE_TIMEOUT, answer)
+        .await
+        .map_err(|_| WebRtcError("host negotiation timed out"))?
 }
 
 /// Resolves when an attached match is retired or its host stops; never for a standalone host.

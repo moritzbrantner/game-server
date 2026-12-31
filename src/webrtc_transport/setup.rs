@@ -241,53 +241,15 @@ impl Lobby {
         .map_err(|_| WebRtcError("host signaling heartbeat failed"))
     }
 
-    /// Obtain temporary relay credentials only from the authenticated setup interface.
-    pub(super) async fn turn_servers(&self) -> Result<Vec<RTCIceServer>> {
-        let body = request(
-            &self.http,
-            &self.config,
-            &format!("/lobbies/{}/turn-credentials", self.lobby_id),
-            json!({"participantId":self.participant.participant_id}),
-            Some(&self.participant.participant_token),
-        )
-        .await?;
-        let expiry = body["expiresAt"]
-            .as_u64()
-            .ok_or(WebRtcError("invalid TURN expiry"))?;
-        if expiry <= now_ms()? {
-            return Err(WebRtcError("expired TURN credentials"));
+    /// This participant's access to relay credentials, usable while the socket is busy.
+    pub(super) fn turn_source(&self) -> TurnSource {
+        TurnSource {
+            config: self.config.clone(),
+            http: self.http.clone(),
+            lobby_id: self.lobby_id.clone(),
+            participant_id: self.participant.participant_id.clone(),
+            participant_token: self.participant.participant_token.clone(),
         }
-        let entries = body["iceServers"]
-            .as_array()
-            .ok_or(WebRtcError("missing TURN servers"))?;
-        if entries.is_empty() || entries.len() > 8 {
-            return Err(WebRtcError("invalid TURN server count"));
-        }
-        entries
-            .iter()
-            .map(|entry| {
-                let urls: Vec<String> = serde_json::from_value(entry["urls"].clone())?;
-                if urls.is_empty()
-                    || urls.len() > 8
-                    || urls
-                        .iter()
-                        .any(|url| !(url.starts_with("turn:") || url.starts_with("turns:")))
-                {
-                    return Err(WebRtcError("invalid TURN URLs"));
-                }
-                Ok(RTCIceServer {
-                    urls,
-                    username: entry["username"]
-                        .as_str()
-                        .ok_or(WebRtcError("missing TURN username"))?
-                        .to_owned(),
-                    credential: entry["credential"]
-                        .as_str()
-                        .ok_or(WebRtcError("missing TURN credential"))?
-                        .to_owned(),
-                })
-            })
-            .collect()
     }
 
     /// Renew only while the existing setup-service lifetime cap permits it.
@@ -342,6 +304,68 @@ impl Lobby {
                 _ => return Err(WebRtcError("signaling disconnected")),
             }
         }
+    }
+}
+
+/// One lobby participant's access to relay credentials, apart from its signaling socket, so
+/// a host can ask for them off the loop that owns the socket. Like [`Lobby`] it holds the
+/// capability and implements neither Debug nor Serialize.
+pub(super) struct TurnSource {
+    config: SetupConfig,
+    http: reqwest::Client,
+    lobby_id: String,
+    participant_id: String,
+    participant_token: String,
+}
+
+impl TurnSource {
+    /// Obtain temporary relay credentials only from the authenticated setup interface.
+    pub(super) async fn servers(&self) -> Result<Vec<RTCIceServer>> {
+        let body = request(
+            &self.http,
+            &self.config,
+            &format!("/lobbies/{}/turn-credentials", self.lobby_id),
+            json!({"participantId":self.participant_id}),
+            Some(&self.participant_token),
+        )
+        .await?;
+        let expiry = body["expiresAt"]
+            .as_u64()
+            .ok_or(WebRtcError("invalid TURN expiry"))?;
+        if expiry <= now_ms()? {
+            return Err(WebRtcError("expired TURN credentials"));
+        }
+        let entries = body["iceServers"]
+            .as_array()
+            .ok_or(WebRtcError("missing TURN servers"))?;
+        if entries.is_empty() || entries.len() > 8 {
+            return Err(WebRtcError("invalid TURN server count"));
+        }
+        entries
+            .iter()
+            .map(|entry| {
+                let urls: Vec<String> = serde_json::from_value(entry["urls"].clone())?;
+                if urls.is_empty()
+                    || urls.len() > 8
+                    || urls
+                        .iter()
+                        .any(|url| !(url.starts_with("turn:") || url.starts_with("turns:")))
+                {
+                    return Err(WebRtcError("invalid TURN URLs"));
+                }
+                Ok(RTCIceServer {
+                    urls,
+                    username: entry["username"]
+                        .as_str()
+                        .ok_or(WebRtcError("missing TURN username"))?
+                        .to_owned(),
+                    credential: entry["credential"]
+                        .as_str()
+                        .ok_or(WebRtcError("missing TURN credential"))?
+                        .to_owned(),
+                })
+            })
+            .collect()
     }
 }
 
