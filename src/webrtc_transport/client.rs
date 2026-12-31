@@ -123,7 +123,8 @@ impl WebRtcClient {
         if lobby.participant_id() == lobby.host_participant_id() {
             return Err(WebRtcError("guest needs its own lobby participant"));
         }
-        let mut peer = Peer::new(lobby.turn_servers().await?, relay_only, &bind_ip).await?;
+        let mut peer =
+            Peer::new(lobby.turn_source().servers().await?, relay_only, &bind_ip).await?;
         let mut channels = peer.create_channels().await?;
         let offer = peer.local_description(true).await?;
         let host = lobby.host_participant_id().to_owned();

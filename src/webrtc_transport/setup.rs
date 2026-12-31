@@ -241,53 +241,15 @@ impl Lobby {
         .map_err(|_| WebRtcError("host signaling heartbeat failed"))
     }
 
-    /// Obtain temporary relay credentials only from the authenticated setup interface.
-    pub(super) async fn turn_servers(&self) -> Result<Vec<RTCIceServer>> {
-        let body = request(
-            &self.http,
-            &self.config,
-            &format!("/lobbies/{}/turn-credentials", self.lobby_id),
-            json!({"participantId":self.participant.participant_id}),
-            Some(&self.participant.participant_token),
-        )
-        .await?;
-        let expiry = body["expiresAt"]
-            .as_u64()
-            .ok_or(WebRtcError("invalid TURN expiry"))?;
-        if expiry <= now_ms()? {
-            return Err(WebRtcError("expired TURN credentials"));
+    /// This participant's access to relay credentials, usable while the socket is busy.
+    pub(super) fn turn_source(&self) -> TurnSource {
+        TurnSource {
+            config: self.config.clone(),
+            http: self.http.clone(),
+            lobby_id: self.lobby_id.clone(),
+            participant_id: self.participant.participant_id.clone(),
+            participant_token: self.participant.participant_token.clone(),
         }
-        let entries = body["iceServers"]
-            .as_array()
-            .ok_or(WebRtcError("missing TURN servers"))?;
-        if entries.is_empty() || entries.len() > 8 {
-            return Err(WebRtcError("invalid TURN server count"));
-        }
-        entries
-            .iter()
-            .map(|entry| {
-                let urls: Vec<String> = serde_json::from_value(entry["urls"].clone())?;
-                if urls.is_empty()
-                    || urls.len() > 8
-                    || urls
-                        .iter()
-                        .any(|url| !(url.starts_with("turn:") || url.starts_with("turns:")))
-                {
-                    return Err(WebRtcError("invalid TURN URLs"));
-                }
-                Ok(RTCIceServer {
-                    urls,
-                    username: entry["username"]
-                        .as_str()
-                        .ok_or(WebRtcError("missing TURN username"))?
-                        .to_owned(),
-                    credential: entry["credential"]
-                        .as_str()
-                        .ok_or(WebRtcError("missing TURN credential"))?
-                        .to_owned(),
-                })
-            })
-            .collect()
     }
 
     /// Renew only while the existing setup-service lifetime cap permits it.
@@ -342,6 +304,68 @@ impl Lobby {
                 _ => return Err(WebRtcError("signaling disconnected")),
             }
         }
+    }
+}
+
+/// One lobby participant's access to relay credentials, apart from its signaling socket, so
+/// a host can ask for them off the loop that owns the socket. Like [`Lobby`] it holds the
+/// capability and implements neither Debug nor Serialize.
+pub(super) struct TurnSource {
+    config: SetupConfig,
+    http: reqwest::Client,
+    lobby_id: String,
+    participant_id: String,
+    participant_token: String,
+}
+
+impl TurnSource {
+    /// Obtain temporary relay credentials only from the authenticated setup interface.
+    pub(super) async fn servers(&self) -> Result<Vec<RTCIceServer>> {
+        let body = request(
+            &self.http,
+            &self.config,
+            &format!("/lobbies/{}/turn-credentials", self.lobby_id),
+            json!({"participantId":self.participant_id}),
+            Some(&self.participant_token),
+        )
+        .await?;
+        let expiry = body["expiresAt"]
+            .as_u64()
+            .ok_or(WebRtcError("invalid TURN expiry"))?;
+        if expiry <= now_ms()? {
+            return Err(WebRtcError("expired TURN credentials"));
+        }
+        let entries = body["iceServers"]
+            .as_array()
+            .ok_or(WebRtcError("missing TURN servers"))?;
+        if entries.is_empty() || entries.len() > 8 {
+            return Err(WebRtcError("invalid TURN server count"));
+        }
+        entries
+            .iter()
+            .map(|entry| {
+                let urls: Vec<String> = serde_json::from_value(entry["urls"].clone())?;
+                if urls.is_empty()
+                    || urls.len() > 8
+                    || urls
+                        .iter()
+                        .any(|url| !(url.starts_with("turn:") || url.starts_with("turns:")))
+                {
+                    return Err(WebRtcError("invalid TURN URLs"));
+                }
+                Ok(RTCIceServer {
+                    urls,
+                    username: entry["username"]
+                        .as_str()
+                        .ok_or(WebRtcError("missing TURN username"))?
+                        .to_owned(),
+                    credential: entry["credential"]
+                        .as_str()
+                        .ok_or(WebRtcError("missing TURN credential"))?
+                        .to_owned(),
+                })
+            })
+            .collect()
     }
 }
 
@@ -412,31 +436,88 @@ pub(super) mod test_support {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
+    use tokio::sync::mpsc;
     use tokio::task::JoinSet;
 
-    /// Local signaling endpoints stand in for the already authenticated setup
-    /// participants. The real adapter/ICE/DataChannels are used by the probe.
+    pub const HOST: &str = "00000001";
+
+    /// What the stand-in setup service does with one credential request of the host.
+    pub enum TurnReply {
+        /// Answers 503.
+        Refuse,
+        /// Keeps the request open and never answers.
+        Hold,
+    }
+
+    /// Local endpoints that stand in for the setup service and its already authenticated
+    /// participants. The real adapter, ICE and DataChannels are used by the probes.
+    pub struct Setup {
+        pub host: Lobby,
+        /// Participants `00000002`, `00000003` and so on.
+        pub guests: Vec<Lobby>,
+        /// Replies to the host's coming credential requests, in order. Without one the host
+        /// gets credentials, as guests always do.
+        pub host_turn: mpsc::UnboundedSender<TurnReply>,
+        /// One message per scripted reply, once the request it answers has arrived.
+        pub host_turn_applied: mpsc::UnboundedReceiver<()>,
+        pub tasks: JoinSet<()>,
+    }
+
+    /// One host and one guest.
     pub async fn lobbies() -> (Lobby, Lobby, JoinSet<()>) {
+        let mut setup = setup(1).await;
+        (setup.host, setup.guests.remove(0), setup.tasks)
+    }
+
+    pub async fn setup(guests: usize) -> Setup {
         let mut tasks = JoinSet::new();
         let http = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = http.local_addr().unwrap();
         let unused_turn = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let turn_address = unused_turn.local_addr().unwrap();
         drop(unused_turn);
+        let (host_turn, mut script) = mpsc::unbounded_channel();
+        let (applied, host_turn_applied) = mpsc::unbounded_channel();
         tasks.spawn(async move {
+            // Held requests stay open until the stand-in ends.
+            let mut held = Vec::new();
             loop {
                 let (mut stream, _) = http.accept().await.unwrap();
+                let mut request = Vec::new();
                 let mut bytes = [0; 4096];
-                let _ = stream.read(&mut bytes).await.unwrap();
-                let body = json!({"expiresAt":now_ms().unwrap()+60_000,"iceServers":[{"urls":[format!("turn:{turn_address}?transport=tcp")],"username":"test","credential":"test"}]}).to_string();
-                let response = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",body.len(),body);
-                stream.write_all(response.as_bytes()).await.unwrap();
+                while !request.windows(4).any(|w| w == b"\r\n\r\n") || !request.ends_with(b"}") {
+                    let read = stream.read(&mut bytes).await.unwrap();
+                    assert_ne!(read, 0, "a credential request ends with its body");
+                    request.extend_from_slice(&bytes[..read]);
+                }
+                let start = request.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+                let asked: Value = serde_json::from_slice(&request[start..]).unwrap();
+                let reply = (asked["participantId"] == HOST)
+                    .then(|| script.try_recv().ok())
+                    .flatten();
+                let scripted = reply.is_some();
+                // A requester that gave up meanwhile is not this stand-in's failure.
+                match reply {
+                    Some(TurnReply::Hold) => held.push(stream),
+                    Some(TurnReply::Refuse) => {
+                        let response = "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                        let _ = stream.write_all(response.as_bytes()).await;
+                    }
+                    None => {
+                        let body = json!({"expiresAt":now_ms().unwrap()+60_000,"iceServers":[{"urls":[format!("turn:{turn_address}?transport=tcp")],"username":"test","credential":"test"}]}).to_string();
+                        let response = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",body.len(),body);
+                        let _ = stream.write_all(response.as_bytes()).await;
+                    }
+                }
+                if scripted {
+                    let _ = applied.send(());
+                }
             }
         });
         let config = SetupConfig::new(&format!("http://{address}"), "http://localhost").unwrap();
         let mut clients = Vec::new();
         let mut servers = Vec::new();
-        for _ in 0..2 {
+        for _ in 0..=guests {
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let address = listener.local_addr().unwrap();
             let accept = async {
@@ -450,41 +531,60 @@ pub(super) mod test_support {
             clients.push(client.unwrap().0);
             servers.push(server);
         }
-        let mut guest_socket = servers.pop().unwrap();
-        let mut host_socket = servers.pop().unwrap();
+        let guest_id = |index: usize| format!("{:08}", index + 2);
+        let (mut to_host, mut from_host) = servers.remove(0).split();
+        let mut to_guests = Vec::new();
+        let mut from_guests = Vec::new();
+        for (index, socket) in servers.into_iter().enumerate() {
+            let (sink, stream) = socket.split();
+            let id = guest_id(index);
+            to_guests.push(sink);
+            from_guests.push(stream.map(move |message| (id.clone(), message)));
+        }
+        let mut from_guests = futures_util::stream::select_all(from_guests);
+        // A participant that left meanwhile only misses its signal.
         tasks.spawn(async move {
             loop {
                 tokio::select! {
-                    Some(Ok(Message::Text(text))) = host_socket.next() => {
+                    Some(Ok(Message::Text(text))) = from_host.next() => {
                         let event: Value = serde_json::from_str(&text).unwrap();
-                        if event["type"] == "signal" {
-                            guest_socket.send(Message::Text(json!({"type":"signal","from":"00000001","payload":event["payload"]}).to_string().into())).await.unwrap();
+                        let guest = event["to"].as_str()
+                            .and_then(|to| to.parse::<usize>().ok())
+                            .and_then(|to| to_guests.get_mut(to.checked_sub(2)?));
+                        if event["type"] == "signal" && let Some(guest) = guest {
+                            let _ = guest.send(Message::Text(json!({"type":"signal","from":HOST,"payload":event["payload"]}).to_string().into())).await;
                         }
                     },
-                    Some(Ok(Message::Text(text))) = guest_socket.next() => {
+                    Some((from, Ok(Message::Text(text)))) = from_guests.next() => {
                         let event: Value = serde_json::from_str(&text).unwrap();
                         if event["type"] == "signal" {
-                            host_socket.send(Message::Text(json!({"type":"signal","from":"00000002","payload":event["payload"]}).to_string().into())).await.unwrap();
+                            let _ = to_host.send(Message::Text(json!({"type":"signal","from":from,"payload":event["payload"]}).to_string().into())).await;
                         }
                     },
                     else => return,
                 }
             }
         });
-        let mut lobby = |id: &str| Lobby {
+        let mut lobby = |id: String| Lobby {
             config: config.clone(),
             http: Lobby::http().unwrap(),
             lobby_id: "000000000001".to_owned(),
             participant: Participant {
-                participant_id: id.to_owned(),
+                participant_id: id,
                 participant_token: "0".repeat(64),
-                host_participant_id: "00000001".to_owned(),
+                host_participant_id: HOST.to_owned(),
                 expires_at: u64::MAX,
                 max_expires_at: u64::MAX,
             },
             socket: clients.remove(0),
         };
-        (lobby("00000001"), lobby("00000002"), tasks)
+        Setup {
+            host: lobby(HOST.to_owned()),
+            guests: (0..guests).map(|index| lobby(guest_id(index))).collect(),
+            host_turn,
+            host_turn_applied,
+            tasks,
+        }
     }
 }
 

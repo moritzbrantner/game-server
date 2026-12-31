@@ -65,6 +65,14 @@ again at runtime admission, and during an established peer's lifetime (idle boun
 100 ms). Revocation closes the peer and disconnects its current lease. Clients
 bound the entire connection/reconnection attempt to 100 seconds.
 
+Each approved offer is answered in a task of its own
+([ADR 0020](adr/0020-webrtc-negotiation-off-the-host-loop.md)): the request for
+relay credentials and up to 20 seconds of ICE gathering hold up neither other
+guests nor heartbeat, disconnects and shutdown. If either fails, the host logs it
+and that guest gets no answer; connected guests are unaffected. A participant's newer
+offer ends its older one that is still being answered, and offers being answered
+count toward the 16 connected guests.
+
 Stopping the attachment closes only its WebRTC peers and leaves the managed host
 serving. Managed drain, match retirement or owner shutdown ends the attachment;
 the original owner retains freeze/save/recovery responsibilities. Dedicated
