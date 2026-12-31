@@ -496,9 +496,23 @@ fn managed_state<S: GameSimulation>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::webrtc_transport::setup::test_support::{self, TurnReply};
     use crate::{SimulationError, SimulationSnapshot};
 
+    /// Far below the ten seconds after which a held credential request gives up by itself.
+    const PROMPT: Duration = Duration::from_secs(5);
+
     struct EchoContent;
+
+    impl ControlService for EchoContent {
+        fn handle(
+            &self,
+            _: ControlContext,
+            payload: &[u8],
+        ) -> std::result::Result<Vec<u8>, ControlServiceError> {
+            Ok(payload.to_vec())
+        }
+    }
 
     impl crate::webrtc_transport::WebRtcContentService for EchoContent {
         fn handle<'a>(
@@ -630,20 +644,23 @@ mod tests {
 
     /// A standalone host for `simulation` and its guest's end of the signaling.
     async fn standalone<S: GameSimulation>(simulation: S) -> (WebRtcHost<S>, Lobby, JoinSet<()>) {
-        let (lobby, guest, signaling) =
-            crate::webrtc_transport::setup::test_support::lobbies().await;
-        let host = WebRtcHost::new(
+        let (lobby, guest, signaling) = test_support::lobbies().await;
+        (standalone_host(lobby, simulation), guest, signaling)
+    }
+
+    /// A standalone host whose control echoes the request.
+    fn standalone_host<S: GameSimulation>(lobby: Lobby, simulation: S) -> WebRtcHost<S> {
+        WebRtcHost::new(
             lobby,
             MatchId::new("standalone").unwrap(),
             Arc::new(Mutex::new(MatchRuntime::new(simulation, 400))),
-            Arc::new(crate::RejectControlService),
+            Arc::new(EchoContent),
             WebRtcHostConfig {
                 bind_ip: "127.0.0.1".to_owned(),
                 relay_only: false,
             },
         )
-        .unwrap();
-        (host, guest, signaling)
+        .unwrap()
     }
 
     #[tokio::test]
@@ -697,5 +714,123 @@ mod tests {
         }
         stop.send(()).unwrap();
         assert_eq!(tasks.join_next().await.unwrap().unwrap(), Ok(()));
+    }
+
+    /// An approved offer whose description the host never reads in these tests: its
+    /// credential request for the offer is refused or held first.
+    fn offer_without_session() -> Value {
+        json!({
+            "adapter": SIGNAL_ADAPTER,
+            "kind": "offer",
+            "matchId": "standalone",
+            "description": {"type": "offer", "sdp": ""},
+        })
+    }
+
+    /// A standalone host that serves until the returned sender fires or is dropped.
+    fn serve(lobby: Lobby) -> (tokio::sync::oneshot::Sender<()>, JoinSet<Result<()>>) {
+        let host = standalone_host(lobby, crate::DemoSimulation::default());
+        let (stop, shutdown) = tokio::sync::oneshot::channel();
+        let mut hosting = JoinSet::new();
+        hosting.spawn(host.run(|_| true, async {
+            let _ = shutdown.await;
+        }));
+        (stop, hosting)
+    }
+
+    async fn join(guest: Lobby) -> Result<crate::webrtc_transport::WebRtcClient> {
+        let id = MatchId::new("standalone").unwrap();
+        crate::webrtc_transport::WebRtcClient::connect(guest, id, "127.0.0.1", false).await
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_refused_credential_request_fails_only_that_guests_join() {
+        let probe = async {
+            let mut setup = test_support::setup(2).await;
+            let mut refused = setup.guests.pop().unwrap();
+            let (stop, mut hosting) = serve(setup.host);
+            let mut connected = join(setup.guests.pop().unwrap()).await.unwrap();
+
+            setup.host_turn.send(TurnReply::Refuse).unwrap();
+            refused
+                .signal(test_support::HOST, offer_without_session())
+                .await
+                .unwrap();
+            setup.host_turn_applied.recv().await.unwrap();
+
+            // The host goes on admitting guests, this one included once the service answers.
+            let joined = tokio::select! {
+                ended = hosting.join_next() => panic!("the host stopped serving: {ended:?}"),
+                joined = join(refused) => joined.unwrap(),
+            };
+            assert_eq!(
+                connected.control(b"still served").await.unwrap().payload,
+                b"still served"
+            );
+            joined.close().await.unwrap();
+            connected.close().await.unwrap();
+            stop.send(()).unwrap();
+            assert_eq!(hosting.join_next().await.unwrap().unwrap(), Ok(()));
+        };
+        timeout(Duration::from_secs(20), probe)
+            .await
+            .expect("bounded refused-credentials probe");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_hanging_negotiation_holds_up_neither_another_guest_nor_shutdown() {
+        let probe = async {
+            let mut setup = test_support::setup(2).await;
+            let mut hanging = setup.guests.pop().unwrap();
+            let (stop, mut hosting) = serve(setup.host);
+
+            setup.host_turn.send(TurnReply::Hold).unwrap();
+            hanging
+                .signal(test_support::HOST, offer_without_session())
+                .await
+                .unwrap();
+            setup.host_turn_applied.recv().await.unwrap();
+
+            let admitted = timeout(PROMPT, join(setup.guests.pop().unwrap()))
+                .await
+                .expect("another guest is admitted while the negotiation hangs")
+                .unwrap();
+            admitted.close().await.unwrap();
+            stop.send(()).unwrap();
+            let stopped = timeout(PROMPT, hosting.join_next())
+                .await
+                .expect("shutdown is observed while the negotiation hangs");
+            assert_eq!(stopped.unwrap().unwrap(), Ok(()));
+        };
+        timeout(Duration::from_secs(20), probe)
+            .await
+            .expect("bounded hanging-negotiation probe");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_newer_offer_replaces_the_same_guests_negotiation_in_flight() {
+        let probe = async {
+            let mut setup = test_support::setup(1).await;
+            let mut guest = setup.guests.pop().unwrap();
+            let (stop, mut hosting) = serve(setup.host);
+
+            setup.host_turn.send(TurnReply::Hold).unwrap();
+            guest
+                .signal(test_support::HOST, offer_without_session())
+                .await
+                .unwrap();
+            setup.host_turn_applied.recv().await.unwrap();
+
+            let client = timeout(PROMPT, join(guest))
+                .await
+                .expect("the newer offer is answered while the older one hangs")
+                .unwrap();
+            client.close().await.unwrap();
+            stop.send(()).unwrap();
+            assert_eq!(hosting.join_next().await.unwrap().unwrap(), Ok(()));
+        };
+        timeout(Duration::from_secs(20), probe)
+            .await
+            .expect("bounded replaced-offer probe");
     }
 }
