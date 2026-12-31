@@ -2,6 +2,7 @@
 
 use std::error::Error;
 use std::fmt;
+use std::str::FromStr;
 
 pub const MAX_MATCH_ID_BYTES: usize = 64;
 
@@ -39,10 +40,10 @@ impl fmt::Display for MatchId {
     }
 }
 
-impl TryFrom<&str> for MatchId {
-    type Error = MatchIdError;
+impl FromStr for MatchId {
+    type Err = MatchIdError;
 
-    fn try_from(value: &str) -> Result<Self, Self::Error> {
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
         Self::new(value)
     }
 }
@@ -73,3 +74,19 @@ impl fmt::Display for MatchIdError {
 }
 
 impl Error for MatchIdError {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn match_id_parses_from_text_with_the_rules_of_new() {
+        let id: MatchId = "uno_01".parse().unwrap();
+        assert_eq!(id, MatchId::new("uno_01").unwrap());
+        assert_eq!(
+            "uno/01".parse::<MatchId>(),
+            Err(MatchIdError::InvalidCharacter('/'))
+        );
+        assert_eq!("".parse::<MatchId>(), Err(MatchIdError::Empty));
+    }
+}
